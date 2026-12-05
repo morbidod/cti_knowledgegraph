@@ -34,3 +34,6 @@ REGOLA_SETTORE_SPECIFICA= """
          Nel dubbio tra Organizzazioni associative e Sanitario, propendi per il Sanitario se gestiscono strutture di assistenza, RSA ecc
 
          """
+REGOLA_COERENZA_INTRA_DIVISIONE_ATECO = """ 
+se il codice ATECO storico e l'attività reale dell'azienda appartengono alla medesima divisione/gruppo merceologico (anche se cambia la sottocategoria specifica o se l'azienda eroga servizi accessori come installazione, manutenzione, chiavi in mano o formazione sull'uso dei propri prodotti), l'ATECO storico va considerato CONFORME
+"""
