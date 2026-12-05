@@ -1,6 +1,6 @@
 from google.adk.agents import LlmAgent
 from taxonomy import NIS2_TAXONOMY_GUIDE,TARGET_SECTORS_PROMPT
-from regole import REGOLA_UNIVERSALE_SETTORE_BUSINESS,REGOLA_SETTORE_SPECIFICA, RREGOLA_COERENZA_INTRA_DIVISIONE_ATECO
+from regole import REGOLA_UNIVERSALE_SETTORE_BUSINESS, REGOLA_SETTORE_SPECIFICA, REGOLA_COERENZA_INTRA_DIVISIONE_ATECO
 
 from tools import google_search_company, cerca_candidati_ateco
 
@@ -169,7 +169,7 @@ RISPONDI ESCLUSIVAMENTE CON QUESTO JSON:
 researcher_agent_c = LlmAgent(
     name="researcher_agent_c",
     model="gemini-2.5-flash",
-    instruction="""Sei il ricercatore operativo per lo SCENARIO C DISCOVERY (Nessun settore NIS 2 dichiarato).
+    instruction=f"""Sei il ricercatore operativo per lo SCENARIO C DISCOVERY (Nessun settore NIS 2 dichiarato).
 Ricevi una scheda con: Denominazione, Partita IVA, Qualifica presunta (Soggetto Essenziale, Importante, Fuori Perimetro) e codice ATECO anagrafico (dato storico, potenzialmente superato).
 
 COMPITI:
@@ -182,7 +182,8 @@ FORMATO REPORT:
 **1. Fonte Identificata:** [URL/Portali verificati tramite Denominazione e P.IVA]
 **2. Operatività Reale Web (Core Business):** [Descrizione dell'attività prevalente accertata]
 **3. Sintesi attività reale (Query ATECO):** [Max 15 parole focalizzate su cosa è e cosa fa, senza settore dei clienti]
-**4. Raccordo ATECO Storico:** [CONFORME | OBSOLETO/SUPERATO | CONTENITORE_FORMALE - Dettaglio sull'operatività effettiva] Utilizza {REGOLA_COERENZA_INTRA_DIVISIONE_ATECO}""",
+**4. Raccordo ATECO Storico:** [CONFORME | OBSOLETO/SUPERATO | CONTENITORE_FORMALE - Dettaglio sull'operatività effettiva] Utilizza {REGOLA_COERENZA_INTRA_DIVISIONE_ATECO}
+""",
     tools=[google_search_company],
 )
 

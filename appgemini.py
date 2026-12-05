@@ -1,6 +1,8 @@
 import ast
 import hashlib
 from networkx.algorithms.community import louvain_communities
+from collections import Counter
+from itertools import combinations
 import matplotlib.pyplot as plt
 from pyvis.network import Network
 import streamlit.components.v1 as components
@@ -232,7 +234,203 @@ def parse_list_col(val) -> list:
     return [str(res).strip()]
   except Exception:
     return [s]
+  
+def _parse_list_safe(val):
+    """Normalizza colonne serializzate come liste Python o stringhe separate da virgola."""
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if pd.isna(val):
+        return []
+    s = str(val).strip()
+    if not s or s in ("[]", "nan", "None", "N/D"):
+        return []
+    if s.startswith("[") and s.endswith("]"):
+        try:
+            parsed = ast.literal_eval(s)
+            return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            pass
+    return [x.strip() for x in s.split(",") if x.strip()]
 
+def build_cooccurrence_graph(df: pd.DataFrame, mode: str = "intra", top_n: int = 10, min_weight: int = 2):
+    """
+    Calcola le co-occorrenze delle minacce dal DataFrame:
+    - mode == 'intra': minacce co-presenti nello stesso incidente
+    - mode == 'inter': minacce che colpiscono la stessa organizzazione in incidenti diversi
+    """
+    pair_counter = Counter()
+    org_counter = {}
+
+    if mode == "intra":
+        for _, row in df.iterrows():
+            threats = sorted(set(_parse_list_safe(row.get("minaccia", []))))
+            for m1, m2 in combinations(threats, 2):
+                pair_counter[(m1, m2)] += 1
+    else:
+        # Co-occorrenza longitudinale tra incidenti distinti della stessa organizzazione
+        df_sorted = df.copy()
+        if "data" in df_sorted.columns:
+            df_sorted = df_sorted.sort_values("data")
+        for org_id, grp in df_sorted.groupby("denominazione"):
+            if len(grp) < 2:
+                continue
+            inc_threats = [_parse_list_safe(x) for x in grp["minaccia"]]
+            seen_pairs_org = set()
+            for i in range(len(inc_threats)):
+                for j in range(i + 1, len(inc_threats)):
+                    for m1 in inc_threats[i]:
+                        for m2 in inc_threats[j]:
+                            pair = (m1, m2)
+                            pair_counter[pair] += 1
+                            seen_pairs_org.add(pair)
+            for p in seen_pairs_org:
+                org_counter[p] = org_counter.get(p, 0) + 1
+
+    rows = []
+    for (m1, m2), cnt in pair_counter.items():
+        if cnt >= min_weight:
+            rows.append({
+                "Minaccia 1": m1,
+                "Minaccia 2": m2,
+                "Occorrenze": cnt,
+                "Org. Recidive": org_counter.get((m1, m2), cnt) if mode == "inter" else cnt,
+            })
+
+    res_df = pd.DataFrame(rows)
+    if res_df.empty:
+        return nx.Graph(), res_df
+
+    sort_col = "Org. Recidive" if mode == "inter" else "Occorrenze"
+    res_df = res_df.sort_values(by=[sort_col, "Occorrenze"], ascending=False).reset_index(drop=True)
+    df_plot = res_df.head(top_n)
+
+    # Colorazione semantica per macro-famiglia Kill Chain
+    def get_threat_color(name: str) -> str:
+        n = name.lower()
+        if any(k in n for k in ["web", "vulnerabilit", "defacement", "misconfig", "firmware"]):
+            return "#e41a1c"  # Rosso: Perimetro Web / Exploit
+        if any(k in n for k in ["phishing", "email", "credenziali", "identit", "mitm", "man-in-the-middle", "spam"]):
+            return "#377eb8"  # Blu: Identità / Email / Social Eng.
+        if any(k in n for k in ["esfiltrazione", "ransomware", "esposizione"]):
+            return "#984ea3"  # Viola: Impatto / Dati / Estorsione
+        return "#4daf4a"      # Verde: Altro / Infrastruttura
+
+    G = nx.DiGraph() if mode == "inter" else nx.Graph()
+    for _, r in df_plot.iterrows():
+        u, v, w = r["Minaccia 1"], r["Minaccia 2"], int(r[sort_col])
+        G.add_edge(u, v, weight=w, label=str(w), title=f"{u} ↔ {v}: {w} casi")
+
+    w_deg = dict(G.degree(weight="weight"))
+    for n in G.nodes():
+        G.nodes[n]["label"] = n
+        G.nodes[n]["color"] = get_threat_color(n)
+        G.nodes[n]["size"] = 18 + min(w_deg[n] * 1.1, 32)
+        G.nodes[n]["title"] = f"<b>{n}</b><br>Grado pesato: {w_deg[n]}"
+
+    return G, res_df
+
+def render_pyvis_network(G: nx.Graph, height: str = "620px", directed: bool = False):
+    """Renderizza un grafo NetworkX in Streamlit tramite PyVis."""
+    net = Network(height=height, width="100%", bgcolor="#ffffff", font_color="#111111", directed=directed)
+    net.barnes_hut(gravity=-4500, central_gravity=0.35, spring_length=160, spring_strength=0.04, damping=0.09)
+
+    for node, attrs in G.nodes(data=True):
+        net.add_node(
+            node,
+            label=attrs.get("label", str(node)),
+            title=attrs.get("title", str(node)),
+            color=attrs.get("color", "#377eb8"),
+            size=attrs.get("size", 22),
+            shape=attrs.get("shape", "dot"),
+            font={"size": 14, "bold": True},
+        )
+
+    for u, v, attrs in G.edges(data=True):
+        w = attrs.get("weight", 1)
+        net.add_edge(
+            u,
+            v,
+            value=w,
+            label=str(attrs.get("label", w)),
+            title=attrs.get("title", f"Occorrenze: {w}"),
+            color=attrs.get("color", "#777777"),
+            arrows="to" if directed else "",
+        )
+
+    html = net.generate_html()
+    components.html(html, height=int(height.replace("px", "")) + 20, scrolling=False)
+
+def build_threat_vector_impact_graph(df: pd.DataFrame, selected_threat: str = "Tutte", min_edge_weight: int = 2):
+    """
+    Costruisce il grafo orientato centrato sulla Minaccia:
+    Vettore Tecnico (arancione) <--[usesVector]-- Minaccia (rosso) --[hasImpact]--> Impatto VERIS (viola)
+    """
+    vec_thr_counts = Counter()
+    thr_imp_counts = Counter()
+    chain_counts = Counter()
+
+    for _, row in df.iterrows():
+        threats = _parse_list_safe(row.get("minaccia", []))
+        vectors = _parse_list_safe(row.get("vettore_attacco", []))
+        impacts = _parse_list_safe(row.get("impatto", []))
+
+        if selected_threat != "Tutte":
+            if selected_threat not in threats:
+                continue
+            threats = [selected_threat]
+
+        for t in threats:
+            for v in vectors:
+                vec_thr_counts[(t, v)] += 1
+            for imp in impacts:
+                thr_imp_counts[(t, imp)] += 1
+            for v in vectors:
+                for imp in impacts:
+                    chain_counts[(t, v, imp)] += 1
+
+    G = nx.DiGraph()
+
+    # 1. Minaccia --[usesVector]--> Vettore Tecnico (arco in USCITA dalla Minaccia)
+    for (t, v), cnt in vec_thr_counts.items():
+        if cnt >= min_edge_weight:
+            t_id = f"THR::{t}"
+            v_id = f"VEC::{v}"
+            G.add_node(t_id, label=t, color="#e41a1c", shape="dot", size=28, title=f"Minaccia ACN: {t}")
+            G.add_node(v_id, label=v, color="#ff7f00", shape="triangle", size=22, title=f"Vettore Tecnico: {v}")
+            G.add_edge(
+                t_id,
+                v_id,
+                weight=cnt,
+                label=f"usesVector ({cnt})",
+                title=f"{t} usesVector {v}: {cnt} incidenti",
+                color="#ff7f00",
+            )
+
+    # 2. Minaccia --[hasImpact]--> Impatto VERIS (arco in USCITA dalla Minaccia)
+    for (t, imp), cnt in thr_imp_counts.items():
+        if cnt >= min_edge_weight:
+            t_id = f"THR::{t}"
+            i_id = f"IMP::{imp}"
+            G.add_node(t_id, label=t, color="#e41a1c", shape="dot", size=28, title=f"Minaccia ACN: {t}")
+            G.add_node(i_id, label=imp, color="#984ea3", shape="square", size=22, title=f"Impatto VERIS: {imp}")
+            G.add_edge(
+                t_id,
+                i_id,
+                weight=cnt,
+                label=f"hasImpact ({cnt})",
+                title=f"{t} hasImpact {imp}: {cnt} incidenti",
+                color="#984ea3",
+            )
+
+    chain_rows = [
+        {"Minaccia": t, "Vettore Tecnico (usesVector)": v, "Impatto VERIS (hasImpact)": imp, "Incidenti": cnt}
+        for (t, v, imp), cnt in chain_counts.items()
+    ]
+    chain_df = pd.DataFrame(chain_rows)
+    if not chain_df.empty:
+        chain_df = chain_df.sort_values(by="Incidenti", ascending=False).reset_index(drop=True)
+
+    return G, chain_df
 
 # ==================================================
 # 3. LOAD DATASET
@@ -427,6 +625,7 @@ def build_rdf_graph(df_input: pd.DataFrame, _partition: dict, _nx_graph) -> Grap
     g.add((org_uri, RDFS.label, Literal(soggetto, datatype=XSD.string)))
     g.add((org_uri, ACN.hasSector, sec_uri))
     g.add((org_uri, ACN.dimensione, Literal(dimensione, datatype=XSD.string)))
+    g.add((org_uri, ACN.region, Literal(regione, datatype=XSD.string)))
     prof_uri = ACN[f"profile_{slugify(settore)}_{slugify(dimensione)}"]
     g.add((org_uri, ACN.hasProfile, prof_uri))
 
@@ -512,7 +711,7 @@ st.sidebar.download_button(
 # ==================================================
 # 7. TABS DELL'APPLICAZIONE
 # ==================================================
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7,tab_cooc, tab_chain,tab_reg = st.tabs([
     "Overview",
     "Heatmap",
     "Community (Louvain)",
@@ -520,6 +719,9 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "Graph Topologico",
     "Kill Chain, Impatti & MITRE",
     "Analisi Impatti & Sorgenti CTI",
+    "Co-occorrenze Minacce",
+    "Catena Minaccia → Vettore → Impatto",
+    "Regioni"
 ])
 
 # ==================================================
@@ -715,16 +917,22 @@ with tab5:
     st.info(f"Nodi visualizzati — Profili: {len([n for n, d in G_vis.nodes(data=True) if d.get('node_type')=='profilo'])} | Minacce: {len([n for n, d in G_vis.nodes(data=True) if d.get('node_type')=='minaccia'])} | Vettori tecnici: {n_vet} | Impatti VERIS: {n_imp}")
     # Creazione rete PyVis
     net = Network(
-        height="740px",
+        height="760px",
         width="100%",
         bgcolor="#ffffff",
-        font_color="#222222",
+        font_color="#111111",
         notebook=False,
     )
 
     palette = [
-        "#e41a1c", "#377eb8", "#4daf4a", "#984ea3",
-        "#ff7f00", "#a65628", "#f781bf", "#66c2a5",
+        "#e41a1c",
+        "#377eb8",
+        "#4daf4a",
+        "#984ea3",
+        "#ff7f00",
+        "#a65628",
+        "#f781bf",
+        "#66c2a5",
     ]
 
     for node, attrs in G_vis.nodes(data=True):
@@ -735,52 +943,73 @@ with tab5:
       if ntype == "profilo":
         color = palette[cid % len(palette)]
         shape = "dot"
-        size = 22 + deg * 3
+        size = 24 + deg * 3.5
         sett = attrs.get("settore", "")
         dim = attrs.get("dimensione", "")
-        top_imp = sorted(impatti_per_profilo.get(node, {}).items(), key=lambda x: -x[1])[:3]
-        imp_str = ", ".join([f"{k} ({v})" for k, v in top_imp]) if top_imp else "N/D"
+        top_imp = sorted(
+            impatti_per_profilo.get(node, {}).items(), key=lambda x: -x[1]
+        )[:3]
+        imp_str = (
+            ", ".join([f"{k} ({v})" for k, v in top_imp]) if top_imp else "N/D"
+        )
         tooltip = (
-            f"<b>Profilo:</b> {node}<br>"
-            f"<b>Settore:</b> {sett} | <b>Dim:</b> {dim}<br>"
-            f"<b>Community Louvain:</b> #{cid}<br>"
-            f"<b>Impatti VERIS principali:</b> {imp_str}"
+            f"<b>Profilo:</b> {node}<br><b>Settore:</b> {sett} | <b>Dim:</b>"
+            f" {dim}<br><b>Community Louvain:</b> #{cid}<br><b>Impatti VERIS"
+            f" principali:</b> {imp_str}"
         )
         label_vis = node
 
       elif ntype == "minaccia":
         color = palette[cid % len(palette)]
         shape = "diamond"
-        size = 18 + deg * 3
+        size = 20 + deg * 3.5
         mitre_id = TASSONOMIA_MINACCE.get(node, ("", "N/A", "", ""))[1]
         fase_kc = TASSONOMIA_MINACCE.get(node, ("N/D", "", "", ""))[0]
-        top_vet = sorted(vettori_per_minaccia.get(node, {}).items(), key=lambda x: -x[1])[:3]
-        vet_str = ", ".join([f"{k} ({v})" for k, v in top_vet]) if top_vet else "Non rilevato"
-        top_imp = sorted(impatti_per_minaccia.get(node, {}).items(), key=lambda x: -x[1])[:3]
-        imp_str = ", ".join([f"{k} ({v})" for k, v in top_imp]) if top_imp else "N/D"
+        top_vet = sorted(
+            vettori_per_minaccia.get(node, {}).items(), key=lambda x: -x[1]
+        )[:3]
+        vet_str = (
+            ", ".join([f"{k} ({v})" for k, v in top_vet])
+            if top_vet
+            else "Non rilevato"
+        )
+        top_imp = sorted(
+            impatti_per_minaccia.get(node, {}).items(), key=lambda x: -x[1]
+        )[:3]
+        imp_str = (
+            ", ".join([f"{k} ({v})" for k, v in top_imp]) if top_imp else "N/D"
+        )
         tooltip = (
-            f"<b>Minaccia:</b> {node}<br>"
-            f"<b>Kill Chain:</b> {fase_kc} (MITRE: {mitre_id})<br>"
-            f"<b>Vettori tecnici:</b> {vet_str}<br>"
-            f"<b>Impatti VERIS:</b> {imp_str}"
+            f"<b>Minaccia:</b> {node}<br><b>Kill Chain:</b> {fase_kc} (MITRE:"
+            f" {mitre_id})<br><b>Vettori tecnici:</b> {vet_str}<br><b>Impatti"
+            f" VERIS:</b> {imp_str}"
         )
         label_vis = node
 
       elif ntype == "vettore":
         color = "#f39c12"  # Arancione per Vettori di Attacco
         shape = "triangle"
-        size = 14 + deg * 2
+        size = 15 + deg * 2
         raw_lbl = attrs.get("raw_label", node)
-        tooltip = f"<b>Vettore di Attacco Tecnico:</b> {raw_lbl}<br><b>Minacce collegate:</b> {deg}"
+        tooltip = (
+            f"<b>Vettore di Attacco Tecnico:</b> {raw_lbl}<br><b>Minacce"
+            f" collegate:</b> {deg}"
+        )
         label_vis = raw_lbl
 
       else:  # impatto
         color = "#8e44ad"  # Viola per Impatti VERIS
         shape = "square"
-        size = 14 + deg * 2
+        size = 15 + deg * 2
         raw_lbl = attrs.get("raw_label", node)
-        tooltip = f"<b>Impatto VERIS:</b> {raw_lbl}<br><b>Minacce collegate:</b> {deg}"
+        tooltip = (
+            f"<b>Impatto VERIS:</b> {raw_lbl}<br><b>Minacce collegate:</b>"
+            f" {deg}"
+        )
         label_vis = raw_lbl
+
+      # Font proporzionale alla grandezza del nodo (più grande e marcato per i nodi hub)
+      font_size = int(min(28, max(14, 12 + size * 0.25)))
 
       net.add_node(
           node,
@@ -789,7 +1018,16 @@ with tab5:
           color=color,
           shape=shape,
           size=size,
-          borderWidth=2,
+          borderWidth=2.5,
+          font={
+              "size": font_size,
+              "color": "#0f172a",
+              "face": "arial",
+              "bold": True,
+              "strokeWidth": 4,
+              "strokeColor": "#ffffff",
+              "vadjust": 4,
+          },
       )
 
     for u, v, data in G_vis.edges(data=True):
@@ -811,11 +1049,21 @@ with tab5:
     net.toggle_physics(enable_physics)
     net.set_options("""
     {
+      "nodes": {
+        "scaling": {
+          "label": {
+            "enabled": true,
+            "min": 14,
+            "max": 30,
+            "drawThreshold": 1
+          }
+        }
+      },
       "physics": {
         "forceAtlas2Based": {
-          "gravitationalConstant": -75,
+          "gravitationalConstant": -85,
           "centralGravity": 0.01,
-          "springLength": 150,
+          "springLength": 165,
           "springConstant": 0.08
         },
         "solver": "forceAtlas2Based",
@@ -829,17 +1077,47 @@ with tab5:
     }
     """)
 
-    st.caption(
-        "Legenda forme: **Cerchio** = Profilo Settore (Dimensione) | **Rombo** = Minaccia | "
-        "**Triangolo (arancione)** = Vettore di Attacco | **Quadrato (viola)** = Impatto VERIS"
+    # Legenda visiva con simboli SVG e colori delle Community
+    active_comms = sorted(list(set(partition.values())))
+    comm_badges = "".join([
+        "<span style='display:inline-flex; align-items:center;"
+        " margin-right:12px;'>"
+        f"<span style='width:11px; height:11px; border-radius:50%; background:{palette[c % len(palette)]}; display:inline-block; margin-right:5px;'></span>"
+        f"Comm #{c}</span>"
+        for c in active_comms
+    ])
+
+    st.markdown(
+        f"""
+        <div style="background-color:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:10px 14px; margin-bottom:10px; font-size:13.5px; color:#1e293b;">
+            <div style="margin-bottom:6px; display:flex; flex-wrap:wrap; gap:18px; align-items:center;">
+                <strong>Legenda Simboli:</strong>
+                <span style="display:inline-flex; align-items:center; gap:5px;">
+                    <svg width="14" height="14"><circle cx="7" cy="7" r="6" fill="#377eb8" stroke="#1e293b" stroke-width="1.2"/></svg>
+                    <b>Profilo</b> (Settore + Dim.)
+                </span>
+                <span style="display:inline-flex; align-items:center; gap:5px;">
+                    <svg width="14" height="14"><polygon points="7,1 13,7 7,13 1,7" fill="#e41a1c" stroke="#1e293b" stroke-width="1.2"/></svg>
+                    <b>Minaccia ACN</b>
+                </span>
+                <span style="display:inline-flex; align-items:center; gap:5px;">
+                    <svg width="14" height="14"><polygon points="7,1 13,13 1,13" fill="#f39c12" stroke="#1e293b" stroke-width="1.2"/></svg>
+                    <b>Vettore Tecnico</b>
+                </span>
+                <span style="display:inline-flex; align-items:center; gap:5px;">
+                    <svg width="14" height="14"><rect x="2" y="2" width="10" height="10" fill="#8e44ad" stroke="#1e293b" stroke-width="1.2"/></svg>
+                    <b>Impatto VERIS</b>
+                </span>
+                <span style="color:#64748b; font-size:12.5px;"><i>(Dimensione nodo e testo = grado di connessione)</i></span>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; align-items:center;">
+                <strong style="margin-right:10px;">Colori Community (Louvain):</strong>
+                {comm_badges}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-    st.warning(
-      f"DEBUG — Colonne nel DF: {list(df_filtrato.columns)} | "
-      f"Righe non vuote vettore_attacco: {df_filtrato['vettore_attacco'].notna().sum() if 'vettore_attacco' in df_filtrato else 'COLONNA ASSENTE'} | "
-      f"Righe non vuote impatto: {df_filtrato['impatto'].notna().sum() if 'impatto' in df_filtrato else 'COLONNA ASSENTE'}"
-  )
-  if "impatto" in df_filtrato.columns:
-    st.write("Primi 5 valori grezzi di impatto:", df_filtrato["impatto"].head(5).tolist())
     html_graph = net.generate_html()
     components.html(html_graph, height=760, scrolling=False)
 
@@ -847,6 +1125,11 @@ with tab5:
 # TAB 6: KILL CHAIN, IMPATTI, MITRE & CONTROMISURE (SPARQL)
 # ==================================================
 with tab6:
+  org_preds = sorted({
+    str(p) for s, p, o in kg.triples((None, None, None))
+    if "ORG_" in str(s) or "org_" in str(s)
+})
+  st.caption(f"Predicati reali sui nodi Organizzazione nel grafo kg: {org_preds}")
   st.subheader("Ricostruzione Causale Kill Chain, Impatti VERIS, MITRE/CWE e Contromisure ACN (SPARQL)")
 
   query_kc = """
@@ -860,25 +1143,38 @@ with tab6:
     WHERE {
         ?inc a uco:Incident ;
              uco:hasTarget ?org ;
-             uco:occurrenceDate ?data ;
              uco:hasThreatVector ?vettore .
 
-        ?org rdfs:label ?soggetto ;
-             acn:hasSector ?secUri ;
-             acn:dimensione ?dimensione ;
-             acn:region ?regione .
-        ?secUri rdfs:label ?settore .
+        OPTIONAL { ?inc uco:occurrenceDate ?dataRaw . }
 
-        ?vettore rdfs:label ?minaccia ;
-                 acn:killChainPhase ?fase ;
-                 acn:relatedCWE ?cwe ;
-                 acn:requiresMitigation ?contromisura .
+        OPTIONAL { ?org rdfs:label ?soggRaw . }
+        OPTIONAL { ?org acn:dimensione ?dimRaw . }
+        OPTIONAL { ?org acn:region|acn:regione ?regRaw . }
+        OPTIONAL {
+            ?org acn:hasSector ?secUri .
+            OPTIONAL { ?secUri rdfs:label ?secLabel . }
+        }
+
+        OPTIONAL { ?vettore rdfs:label ?minRaw . }
+        OPTIONAL { ?vettore acn:killChainPhase ?faseRaw . }
+        OPTIONAL { ?vettore acn:relatedCWE ?cweRaw . }
+        OPTIONAL { ?vettore acn:requiresMitigation ?mitigRaw . }
         OPTIONAL { ?vettore acn:mapsToMitre ?mitre . }
-        OPTIONAL { ?inc acn:hasImpact ?impUri . ?impUri rdfs:label ?impLabel . }
-        OPTIONAL { ?inc acn:hasSource ?srcUri . ?srcUri rdfs:label ?srcLabel . }
 
-        BIND(COALESCE(?impLabel, "N/D") AS ?impVal)
-        BIND(COALESCE(?srcLabel, "N/D") AS ?srcVal)
+        OPTIONAL { ?inc acn:hasImpact ?impUri . OPTIONAL { ?impUri rdfs:label ?impLabel . } }
+        OPTIONAL { ?inc acn:hasSource ?srcUri . OPTIONAL { ?srcUri rdfs:label ?srcLabel . } }
+
+        BIND(COALESCE(?soggRaw, REPLACE(STR(?org), "^.*[#/_]", "")) AS ?soggetto)
+        BIND(COALESCE(?secLabel, REPLACE(STR(?secUri), "^.*[#/_]", ""), "N/D") AS ?settore)
+        BIND(COALESCE(?dimRaw, "N/D") AS ?dimensione)
+        BIND(COALESCE(?regRaw, "N/D") AS ?regione)
+        BIND(COALESCE(STR(?dataRaw), "N/D") AS ?data)
+        BIND(COALESCE(?minRaw, REPLACE(STR(?vettore), "^.*[#/_]", "")) AS ?minaccia)
+        BIND(COALESCE(?faseRaw, "N/D") AS ?fase)
+        BIND(COALESCE(?cweRaw, "N/D") AS ?cwe)
+        BIND(COALESCE(?mitigRaw, "N/D") AS ?contromisura)
+        BIND(COALESCE(?impLabel, REPLACE(STR(?impUri), "^.*[#/_]", ""), "N/D") AS ?impVal)
+        BIND(COALESCE(?srcLabel, REPLACE(STR(?srcUri), "^.*[#/_]", ""), "N/D") AS ?srcVal)
     }
     GROUP BY ?inc ?soggetto ?settore ?dimensione ?regione ?data ?fase ?minaccia ?mitre ?cwe ?contromisura
     ORDER BY DESC(?data) ?inc ?fase
@@ -902,7 +1198,11 @@ with tab6:
         "Contromisura ACN": str(r.contromisura),
     })
 
-  st.dataframe(pd.DataFrame(kc_rows), use_container_width=True)
+  df_kc = pd.DataFrame(kc_rows)
+  if df_kc.empty:
+    st.warning(f"Nessun risultato SPARQL trovato (triple totali nel grafo kg: {len(kg)}).")
+  else:
+    st.dataframe(df_kc, use_container_width=True)
 
 # ==================================================
 # TAB 7: ANALISI IMPATTI VERIS & SORGENTI / VETTORI CTI
@@ -969,6 +1269,166 @@ with tab7:
         for r in kg.query(query_src)
     ]
     st.dataframe(pd.DataFrame(src_rows), use_container_width=True)
+
+# ==============================================================================
+# TAB 6: CO-OCCORRENZE MINACCE (INTRA-INCIDENTE & LONGITUDINALI PER ENTITÀ)
+# ==============================================================================
+with tab_cooc:
+    st.subheader("Analisi delle Co-occorrenze tra Minacce (acn:coOccursWith)")
+    c1, c2, c3 = st.columns([2, 1, 1])
+    with c1:
+        cooc_mode = st.radio(
+            "Modalità di analisi:",
+            options=["intra", "inter"],
+            format_func=lambda x: (
+                "Intra-Incidente (minacce simultanee nello stesso evento)"
+                if x == "intra"
+                else "Inter-Incidente / Longitudinale (stessa organizzazione nel tempo)"
+            ),
+            horizontal=True,
+        )
+    with c2:
+        top_n_cooc = st.slider("Top N coppie nel grafo", min_value=5, max_value=30, value=10, step=1)
+    with c3:
+        min_w_cooc = st.slider("Peso minimo arco", min_value=1, max_value=10, value=2, step=1)
+
+    G_cooc, df_cooc = build_cooccurrence_graph(df_filtrato, mode=cooc_mode, top_n=top_n_cooc, min_weight=min_w_cooc)
+
+    if df_cooc.empty:
+        st.info("Nessuna co-occorrenza trovata con i filtri selezionati.")
+    else:
+        col_g, col_t = st.columns([3, 2])
+        with col_g:
+            st.markdown(
+                "**Legenda:** 🔴 Perimetro Web & Exploit | 🔵 Identità, Email & Credenziali | 🟣 Impatto & Esfiltrazione"
+            )
+            render_pyvis_network(G_cooc, height="600px", directed=(cooc_mode == "inter"))
+        with col_t:
+            st.markdown(f"**Tabella Co-occorrenze ({len(df_cooc)} coppie totali)**")
+            st.dataframe(df_cooc, use_container_width=True, height=560)
+
+
+# ==============================================================================
+# TAB 7: CATENA CAUSALE VETTORE TECNICO -> MINACCIA -> IMPATTO VERIS
+# ==============================================================================
+with tab_chain:
+    st.subheader("Catena Causale:  Minaccia (MITRE) → Vettore Tecnico →Impatto VERIS")
+
+    all_threats = sorted({t for row in df_filtrato["minaccia"] for t in _parse_list_safe(row)})
+    col_f1, col_f2 = st.columns([2, 1])
+    with col_f1:
+        sel_threat = st.selectbox("Filtra per singola Minaccia:", options=["Tutte"] + all_threats, index=0)
+    with col_f2:
+        min_edge_chain = st.slider(
+            "Frequenza minima arco (usesVector / hasImpact)",
+            min_value=1,
+            max_value=20,
+            value=2 if sel_threat == "Tutte" else 1,
+            step=1,
+        )
+
+    G_chain, df_chain = build_threat_vector_impact_graph(
+        df_filtrato, selected_threat=sel_threat, min_edge_weight=min_edge_chain
+    )
+
+    if G_chain.number_of_nodes() == 0:
+        st.info("Nessun collegamento Vettore → Minaccia → Impatto soddisfa la soglia selezionata.")
+    else:
+        st.markdown(
+            "**Legenda:** 🔺 **Vettore Tecnico** (`usesVector`) ➔ 🔴 **Minaccia ACN** ➔ 🟪 **Impatto VERIS** (`hasImpact`)"
+        )
+        render_pyvis_network(G_chain, height="620px", directed=True)
+
+        if not df_chain.empty:
+            st.markdown("**Triple Complete Osservate (`Vettore → Minaccia → Impatto`)**")
+            st.dataframe(df_chain, use_container_width=True, height=320)
+
+with tab_reg:
+  st.subheader("Analisi Geografica e Threat Intelligence Territoriale (acn:region)")
+
+  query_reg = """
+    PREFIX uco:  <https://w3id.org/cyber/uco#>
+    PREFIX acn:  <https://www.acn.gov.it/ontology/threat#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+    SELECT ?regione ?inc ?org ?settore ?dimensione ?minaccia ?impatto
+    WHERE {
+        ?inc a uco:Incident ;
+             uco:hasTarget ?org ;
+             uco:hasThreatVector ?vettore .
+
+        ?org acn:region ?regione .
+        OPTIONAL { ?org acn:dimensione ?dimRaw . }
+        OPTIONAL { ?org acn:hasSector ?secUri . OPTIONAL { ?secUri rdfs:label ?secLabel . } }
+        OPTIONAL { ?vettore rdfs:label ?minRaw . }
+        OPTIONAL { ?inc acn:hasImpact ?impUri . OPTIONAL { ?impUri rdfs:label ?impLabel . } }
+
+        BIND(COALESCE(?dimRaw, "N/D") AS ?dimensione)
+        BIND(COALESCE(?secLabel, REPLACE(STR(?secUri), "^.*[#/_]", ""), "N/D") AS ?settore)
+        BIND(COALESCE(?minRaw, REPLACE(STR(?vettore), "^.*[#/_]", "")) AS ?minaccia)
+        BIND(COALESCE(?impLabel, REPLACE(STR(?impUri), "^.*[#/_]", ""), "N/D") AS ?impatto)
+    }
+    """
+
+  reg_rows = [
+      {
+          "Regione": str(r.regione),
+          "Incidenti": str(r.inc).split("/")[-1],
+          "Organizzazione": str(r.org).split("/")[-1],
+          "Settore": str(r.settore),
+          "Dimensione": str(r.dimensione),
+          "Minaccia": str(r.minaccia),
+          "Impatto": str(r.impatto),
+      }
+      for r in kg.query(query_reg)
+  ]
+
+  df_reg = pd.DataFrame(reg_rows)
+
+  if df_reg.empty:
+    st.info("Nessun dato regionale presente nel grafo kg (verifica di aver svuotato la cache con 'C').")
+  else:
+    # 1. Sintesi Aggregata per Regione (Incidenti, Enti, Recidiva, Minaccia & Impatto Dominante)
+    summary_list = []
+    for reg, grp in df_reg.groupby("Regione"):
+      n_inc = grp["Incidenti"].nunique()
+      n_org = grp["Organizzazione"].nunique()
+      recidiva = round(n_inc / n_org, 2) if n_org > 0 else 0
+      top_min = grp["Minaccia"].value_counts().idxmax()
+      top_sec = grp["Settore"].value_counts().idxmax()
+      imp_valid = grp[grp["Impatto"] != "N/D"]["Impatto"]
+      top_imp = imp_valid.value_counts().idxmax() if not imp_valid.empty else "N/D"
+
+      summary_list.append({
+          "Regione": reg,
+          "Incidenti Unici": n_inc,
+          "Enti Colpiti": n_org,
+          "Indice Recidiva (Inc/Ente)": recidiva,
+          "Settore Più Colpito": top_sec,
+          "Minaccia Dominante": top_min,
+          "Impatto Prevalente": top_imp,
+      })
+
+    df_reg_sum = pd.DataFrame(summary_list).sort_values(by="Incidenti Unici", ascending=False).reset_index(drop=True)
+
+    col1, col2 = st.columns([3, 2])
+    with col1:
+      st.markdown("**Profilo di Rischio per Regione**")
+      st.dataframe(df_reg_sum, use_container_width=True, height=450)
+
+    with col2:
+      st.markdown("**Top 10 Regioni per Volume di Incidenti**")
+      chart_data = df_reg_sum.head(10).set_index("Regione")[["Incidenti Unici", "Enti Colpiti"]]
+      st.bar_chart(chart_data, height=450)
+
+    # 2. Matrice Regione x Minaccia (Top 10 Regioni vs Top 8 Minacce)
+    st.markdown("**Distribuzione delle Minacce nelle Prime 10 Regioni (Heatmap Tabellare)**")
+    top_regs = df_reg_sum.head(10)["Regione"].tolist()
+    top_mins = df_reg["Minaccia"].value_counts().head(8).index.tolist()
+    df_sub = df_reg[df_reg["Regione"].isin(top_regs) & df_reg["Minaccia"].isin(top_mins)]
+
+    piv = pd.crosstab(df_sub["Regione"], df_sub["Minaccia"]).reindex(top_regs).fillna(0).astype(int)
+    st.dataframe(piv.style.background_gradient(cmap="Reds", axis=None), use_container_width=True)
 
 if __name__=="__main__":
   print('hello')
