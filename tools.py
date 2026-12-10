@@ -8,13 +8,15 @@ from sector_lite.sources import GeminiGroundedSearch
 
 import chromadb
 from chromadb.utils import embedding_functions
+from sentence_transformers import SentenceTransformer
 
 CHROMA_DIR = "temp/chroma_ateco_db"
 COLLECTION_NAME = "ateco_settori"
-MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+from build_rag import EMBED_MODEL_NAME
 
 _ateco_collection = None
 
+_embedder = SentenceTransformer(EMBED_MODEL_NAME)
 
 def _get_ateco_collection():
   """Inizializzazione lazy dell'indice ChromaDB: carica i pesi solo quando invocato."""
@@ -22,7 +24,8 @@ def _get_ateco_collection():
   if _ateco_collection is None:
     client = chromadb.PersistentClient(path=CHROMA_DIR)
     emb_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-        model_name=MODEL_NAME
+        model_name=EMBED_MODEL_NAME,
+        model_kwargs={"torch_dtype": "float16"},
     )
     _ateco_collection = client.get_collection(
         name=COLLECTION_NAME, embedding_function=emb_fn
@@ -37,9 +40,12 @@ def cerca_candidati_ateco(descrizione_attivita_reale: str, top_k: int = 5) -> st
   if not descrizione_attivita_reale or not str(descrizione_attivita_reale).strip():
     return "Nessuna descrizione fornita per la ricerca ATECO."
 
+  q_emb = _embedder.encode([descrizione_attivita_reale], normalize_embeddings=True).tolist()
+
   collection = _get_ateco_collection()
   res = collection.query(
       query_texts=[str(descrizione_attivita_reale).strip()],
+      query_embeddings = q_emb,
       n_results=top_k,
       where={"livello": {"$ne": "Divisione"}},
       include=["metadatas", "distances"],

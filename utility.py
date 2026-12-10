@@ -414,7 +414,7 @@ pipeline_a = SequentialAgent(
     name="pipeline_scenario_a",
     sub_agents=[
         researcher_agent_a,
-        unified_classifier_agent_a
+        classifier_agent_a
         # nis_classifier_agent_a,
         # business_classifier_agent_a,
         # decision_summarizer_agent_a,
@@ -425,7 +425,7 @@ pipeline_b = SequentialAgent(
     name="pipeline_scenario_b",
     sub_agents=[
         researcher_agent_b,
-        unified_classifier_agent_b
+        classifier_agent_b
         # nis_classifier_agent_b,
         # business_classifier_agent_b,
         # decision_summarizer_agent_b,
@@ -436,7 +436,7 @@ pipeline_c = SequentialAgent(
     name="pipeline_scenario_c",
     sub_agents=[
         researcher_agent_c,
-        business_classifier_agent_c,
+        classifier_agent_c,
         #decision_summarizer_agent_c,
     ],
 )
@@ -462,338 +462,42 @@ import json
 import re
 
 def parse_pipeline_output(pipeline_output: dict, db_ctx: dict) -> dict:
-  """Parser con tracciamento esplicito di (A) coerenza NIS e (B) scelta e coerenza business."""
-  scenario = db_ctx.get("scenario", "SCENARIO_C_DISCOVERY")
-  ateco_storico = db_ctx.get("ateco_anagrafica", "N/D")
-
-  # 1. Recupero payload JSON degli agenti
-  cls_data = extract_json_block(
+  """Parser unificato allineato allo schema JSON comune dei tre classificatori."""
+  cls_data = (
       pipeline_output.get("classifier_agent_a")
       or pipeline_output.get("classifier_agent_b")
-      or pipeline_output.get("business_classifier_agent_c", "")
+      or pipeline_output.get("classifier_agent_c")
+      or ""
+  )
+  #cls_data = extract_json_block(cls_raw)
+
+  res_text = (
+      pipeline_output.get("researcher_agent_a")
+      or pipeline_output.get("researcher_agent_b")
+      or pipeline_output.get("researcher_agent_c")
+      or ""
   )
 
-  ver_data = extract_json_block(
-      pipeline_output.get("business_verifier_agent_a")
-      or pipeline_output.get("verifier_agent_b")
-      or pipeline_output.get("business_verifier_agent_c", "")
-  )
-
-  # Recupero payload strutturato del summarizer
-  sum_data = extract_json_block(
-      pipeline_output.get("decision_summarizer_agent", "")
-  )
-
-  # 2. Qualifica Normativa NIS 2
-  qualifica_normativa = db_ctx.get("qualifica_normativa", "FUORI_PERIMETRO")
-
-  if qualifica_normativa == "FUORI_PERIMETRO":
-    chiave_nis_primaria = "Fuori Perimetro NIS 2"
-    chiavi_nis_secondarie = []
-  else:
-    settori_autodichiarati = db_ctx.get("settori_nis_autodichiarati", [])
-    default_settore = (
-        settori_autodichiarati[0]
-        if settori_autodichiarati
-        else "Da Attribuire"
-    )
-    chiave_nis_primaria = (
-        cls_data.get("chiave_principale")
-        or ver_data.get("chiave_principale_validata")
-        or default_settore
-    )
-    chiavi_nis_secondarie = cls_data.get(
-        "chiavi_secondarie"
-    ) or ver_data.get("chiavi_secondarie_validate", [])
-
-  # 3. Tracciamento ATECO
-  ateco_audit = ver_data.get("ateco_audit", {})
-  if isinstance(ateco_audit, dict):
-    ateco_stato = (
-        ateco_audit.get("coerenza")
-        or ateco_audit.get("coerenza_normativa")
-        or (
-            "DISALLINEATO_NON_OSTATIVO"
-            if cls_data.get("incoerenza_ateco", False)
-            else "CONFORME"
-        )
-    )
-    ateco_dettaglio = ateco_audit.get("dettaglio", "")
-  else:
-    ateco_stato = (
-        "DISALLINEATO_NON_OSTATIVO"
-        if cls_data.get("incoerenza_ateco", False)
-        else "CONFORME"
-    )
-    ateco_dettaglio = str(ateco_audit) if ateco_audit else ""
-
-  is_incoerente = cls_data.get("incoerenza_ateco", False) or ateco_stato in [
-      "DISALLINEATO_NON_OSTATIVO",
-      "OBSOLETO_SUPERATO",
-      "CONTENITORE_FORMALE",
-      "NON_PERTINENTE",
-      "SOSPETTO",
-  ]
-
-  # 4. Risoluzione Settore di Business finale
-  settore_business_finale = (
-      sum_data.get("scelta_settore_business")
-      or ver_data.get("settore_business_validato")
-      or cls_data.get("settore_business_proposto")
-      or "NON_VALORIZZATO"
-  )
-
-  # 5. Estrazione Esplicita dei Punti (A) e (B) dal Summarizer
-  coerenza_nis_punto_a = sum_data.get(
-      "coerenza_nis_dichiarato"
-  ) or cls_data.get(
-      "descrizione_sintetica", "Non disponibile o fuori perimetro"
-  )
-
-  esito_coerenza_nis_a = sum_data.get("esito_coerenza_nis") or (
-      "NON_APPLICABILE_FUORI_PERIMETRO"
-      if qualifica_normativa == "FUORI_PERIMETRO"
-      else (
-          "CONFERMATO_COERENTE"
-          if not cls_data.get("incoerenza_ateco", False)
-          else "DISALLINEATO_DA_OPERATIVITA"
-      )
-  )
-
-  coerenza_business_punto_b = sum_data.get(
-      "coerenza_settore_business"
-  ) or ver_data.get("giudizio_critico", "")
-
-  esito_coerenza_business_b = sum_data.get(
-      "esito_coerenza_business", "COERENTE_SOSTANZA"
-  )
-
-  sintesi_completa = sum_data.get("sintesi_decisionale_completa") or str(
-      sum_data
-  )
-
-  #6. Sintesi attivita reale
-  sintesi_attivita_reale=sum_data.get("sintesi_attivita_reale")
-
-
-  # 7. Record Finale per il DataFrame
-  company_info = db_ctx.get("company", {})
   return {
-      "id": company_info.get("id") or db_ctx.get("id"),
-      "denominazione": (
-          company_info.get("denominazione") or db_ctx.get("denominazione")
-      ),
+      "id": db_ctx.get("id"),
+      "denominazione": db_ctx.get("denominazione"),
       "partita_iva": db_ctx.get("partita_iva"),
-      "sintesi_attivita_reale": sintesi_attivita_reale,
-      "scenario_triage": scenario,
-      # Inquadramento Normativo NIS
-      "qualifica_normativa_nis": qualifica_normativa,
-      "settore_nis_primario": chiave_nis_primaria,
-      "settori_nis_secondari": chiavi_nis_secondarie,
-      "anomalia_dichiarativa_nis": (
-          db_ctx.get("stato_allineamento") == "ANOMALIA_DICHIARATIVA_INDEBITA"
-      ),
-      # (A) COERENZA SETTORE NIS DICHIARATO
-      "nis_esito_coerenza_dichiarato": esito_coerenza_nis_a,
-      "nis_dettaglio_coerenza_dichiarato": coerenza_nis_punto_a,
-      # (B) SCELTA SETTORE BUSINESS E COERENZA
-      "settore_business_finale": settore_business_finale,
-      "business_esito_coerenza": esito_coerenza_business_b,
-      "business_dettaglio_scelta_e_coerenza": coerenza_business_punto_b,
-      # Audit ATECO
-      "ateco_anagrafica_codice": ateco_storico,
-      "ateco_incoerenza_flag": is_incoerente,
-      "ateco_stato_allineamento": ateco_stato,
-      "ateco_dettaglio_audit": ateco_dettaglio,
-      # Revisione Umana & Provenance
-      "necessita_revisione_umana": ver_data.get(
-          "necessita_revisione_umana", False
-      ),
-      "sintesi_decisionale": sintesi_completa,
-  }
-
-def extract_json_block(text_response: str) -> dict:
-  """Estrae in modo sicuro un dizionario da blocchi di codice markdown o testo grezzo."""
-  if not text_response:
-    return {}
-  if isinstance(text_response, dict):
-    return text_response
-  try:
-    # Cerca il pattern ```json ... ``` o {...}
-    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text_response, re.DOTALL)
-    if match:
-      return json.loads(match.group(1))
-    match_braces = re.search(r"(\{.*\})", text_response, re.DOTALL)
-    if match_braces:
-      return json.loads(match_braces.group(1))
-    return json.loads(text_response)
-  except Exception:
-    return {}
-
-def extract_agent_responses(runner_events) -> dict:
-  """Estrae i contenuti testuali emessi da ciascun agente gestendo part text None (tool calls)."""
-  responses = {}
-
-  if isinstance(runner_events, dict):
-    return runner_events
-  if not isinstance(runner_events, list):
-    return {"raw_output": str(runner_events)}
-
-  for event in runner_events:
-    # 1. Recupera il nome dell'agente
-    author = getattr(event, "author", None)
-    if not author and isinstance(event, dict):
-      author = (
-          event.get("author")
-          or event.get("agent_name")
-          or event.get("sender")
-      )
-
-    # 2. Recupera e concatena solo le parti di testo valide (non None)
-    content = ""
-    if hasattr(event, "content"):
-      c = event.content
-      if hasattr(c, "parts") and c.parts:
-        text_parts = []
-        for p in c.parts:
-          t = getattr(p, "text", None)
-          if t is not None:
-            text_parts.append(str(t))
-        content = "".join(text_parts)
-      elif isinstance(c, str):
-        content = c
-    elif hasattr(event, "text"):
-      t = event.text
-      content = str(t) if t is not None else ""
-    elif isinstance(event, dict):
-      content = str(
-          event.get("content")
-          or event.get("text")
-          or event.get("message")
-          or ""
-      )
-
-    if author and content.strip():
-      # Se un agente parla più volte (es. prima e dopo la tool call), accumula il testo
-      if author in responses:
-        responses[author] += "\n" + content
-      else:
-        responses[author] = content
-
-  return responses
-
-def parse_pipeline_output_old(pipeline_output: dict, db_ctx: dict) -> dict:
-  """Parser centrale con tracciamento esplicito dell'allineamento ATECO e NIS 2."""
-  scenario = db_ctx.get("scenario", "SCENARIO_C_DISCOVERY")
-  ateco_storico = db_ctx.get("ateco_anagrafica", "N/D")
-
-  # 1. Recupero payload JSON degli agenti
-  cls_data = extract_json_block(
-      pipeline_output.get("classifier_agent_a")
-      or pipeline_output.get("classifier_agent_b")
-      or pipeline_output.get("business_classifier_agent_c", "")
-  )
-
-  ver_data = extract_json_block(
-      pipeline_output.get("business_verifier_agent_a")
-      or pipeline_output.get("verifier_agent_b")
-      or pipeline_output.get("business_verifier_agent_c", "")
-  )
-
-  sum_data = extract_json_block(
-      pipeline_output.get("decision_summarizer_agent", "")
-  )
-
-  # 2. Qualifica Normativa NIS 2 (definita esplicitamente da db_ctx)
-  qualifica_normativa = db_ctx.get("qualifica_normativa", "FUORI_PERIMETRO")
-
-  # 3. Risoluzione Settori NIS 2
-  if qualifica_normativa == "FUORI_PERIMETRO":
-    chiave_nis_primaria = "Fuori Perimetro NIS 2"
-    chiavi_nis_secondarie = []
-  else:
-    settori_autodichiarati = db_ctx.get("settori_nis_autodichiarati", [])
-    default_settore = (
-        settori_autodichiarati[0]
-        if settori_autodichiarati
-        else "Da Attribuire"
-    )
-    chiave_nis_primaria = (
-        cls_data.get("chiave_principale")
-        or ver_data.get("chiave_principale_validata")
-        or default_settore
-    )
-    chiavi_nis_secondarie = cls_data.get(
-        "chiavi_secondarie"
-    ) or ver_data.get("chiavi_secondarie_validate", [])
-
-  # 4. Tracciamento esplicito Allineamento ATECO
-  ateco_audit = ver_data.get("ateco_audit", {})
-  if isinstance(ateco_audit, dict):
-    ateco_stato = (
-        ateco_audit.get("coerenza")
-        or ateco_audit.get("coerenza_normativa")
-        or (
-            "DISALLINEATO_NON_OSTATIVO"
-            if cls_data.get("incoerenza_ateco", False)
-            else "CONFORME"
-        )
-    )
-    ateco_dettaglio = ateco_audit.get("dettaglio", "")
-  else:
-    ateco_stato = (
-        "DISALLINEATO_NON_OSTATIVO"
-        if cls_data.get("incoerenza_ateco", False)
-        else "CONFORME"
-    )
-    ateco_dettaglio = str(ateco_audit) if ateco_audit else ""
-
-  is_incoerente = cls_data.get("incoerenza_ateco", False) or ateco_stato in [
-      "DISALLINEATO_NON_OSTATIVO",
-      "OBSOLETO_SUPERATO",
-      "CONTENITORE_FORMALE",
-      "NON_PERTINENTE",
-      "SOSPETTO",
-  ]
-
-  # 5. Risoluzione Settore di Business finale
-  settore_business_finale = (
-      ver_data.get("settore_business_validato")
-      or ver_data.get("settore_business_suggerito")
-      or cls_data.get("settore_business_proposto")
-      or cls_data.get("settore_di_business")
-      or "NON_VALORIZZATO"
-  )
-
-  # 6. Costruzione record finale
-  company_info = db_ctx.get("company", {})
-  return {
-      "id": company_info.get("id") or db_ctx.get("id"),
-      "denominazione": company_info.get("denominazione")
-      or db_ctx.get("denominazione"),
-      "partita_iva": db_ctx.get("partita_iva"),
-      "scenario_triage": scenario,
-      # Tracciamento ATECO
-      "ateco_anagrafica_codice": ateco_storico,
-      "ateco_incoerenza_flag": is_incoerente,
-      "ateco_stato_allineamento": ateco_stato,
-      "ateco_dettaglio_audit": ateco_dettaglio,
-      # Inquadramento NIS 2
-      "qualifica_normativa_nis": qualifica_normativa,
-      "stato_allineamento_dichiarazione": db_ctx.get("stato_allineamento"),
-      "settore_nis_primario": chiave_nis_primaria,
-      "settori_nis_secondari": chiavi_nis_secondarie,
-      "anomalia_dichiarativa_nis": (
-          db_ctx.get("stato_allineamento") == "ANOMALIA_DICHIARATIVA_INDEBITA"
-      ),
-      # Inquadramento Merceologico
-      "settore_business_finale": settore_business_finale,
-      "target_sector_originario": db_ctx.get("target_sector"),
-      "necessita_revisione_umana": ver_data.get(
-          "necessita_revisione_umana", False
-      ),
-      # Provenance / Audit Trail
-      "sintesi_decisionale": sum_data.get("sintesi_decisionale", ""),
+      "scenario_triage": db_ctx.get("scenario", "SCENARIO_C_DISCOVERY"),
+      "qualifica_normativa_nis": db_ctx.get("qualifica_normativa", "FUORI_PERIMETRO"),
+      "stato_allineamento_db": db_ctx.get("stato_allineamento"),
+      "anomalia_dichiarativa_nis": db_ctx.get("stato_allineamento") == "ANOMALIA_DICHIARATIVA_INDEBITA",
+      # Campi uniformi restituiti dai 3 classificatori
+      "esito_nis2": cls_data.get("esito_nis2", "N/D"),
+      "settore_nis2_confermato": cls_data.get("settore_nis2_confermato", "N/D"),
+      "settore_target_finale": cls_data.get("settore_target_finale", "NON_VALORIZZATO"),
+      "esito_target_db": cls_data.get("esito_target_db", "N/D"),
+      "ateco_storico": cls_data.get("ateco_storico", db_ctx.get("ateco_anagrafica", "N/D")),
+      "ateco_suggerito": cls_data.get("ateco_suggerito", "N/D"),
+      "incoerenza_ateco": bool(cls_data.get("incoerenza_ateco", False)),
+      "fonte_decisionale": cls_data.get("fonte_decisionale", "N/D"),
+      "motivazione_decisionale": cls_data.get("motivazione_decisionale", ""),
+      "necessita_revisione_umana": bool(cls_data.get("necessita_revisione_umana", False)),
+      "report_researcher": res_text.strip(),
   }
 
 if __name__ == "__main__":

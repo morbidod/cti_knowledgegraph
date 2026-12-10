@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""
+sector_resolver.py — assegna il settore merceologico di un soggetto combinando:
+  - ATECO dichiarato (Registro Imprese)      -> map_sector()
+  - ATECO 2025 ricavati dallo scraping       -> map_sector()
+  - testo del sito + LLM locale (Ollama)     -> solo come arbitro quando le fonti discordano
+
+Logica
+  1. Mappa ogni codice al suo settore con la TUA funzione map_sector(code) -> str | None
+  2. Se dichiarato e scraping portano allo stesso settore  -> "concordante" (LLM non usato)
+  3. Se discordano -> l'LLM sceglie UNA etichetta tra quelle ammesse (output vincolato da
+     JSON schema con enum: un modello piccolo non può inventare settori)
+  4. Se l'LLM non c'è o fallisce -> regola di priorità, e il caso è marcato "da_verificare"
+
+Setup LLM locale:
+  ollama pull qwen2.5:3b        # oppure gemma2:2b / gemma3:4b / qwen2.5:7b
+  pip install requests
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass, field, asdict
+from typing import Callable, Iterable
+from csv_db import CsvDB
+from utility import deterministic_db_retriever,get_specialized_pipeline
+import requests
+import pandas as pd
+import sys, os
+from dotenv import load_dotenv
+from ateco_sector_map import Ateco25SectorMapper
+from web_evidence import get_web_evidence
+from rag_retriever import AtecoRagRetriever
+from build_rag import CHROMA_DIR,COLLECTION_NAME,EMBED_MODEL_NAME
+from r0_denominazione import r0_classifica
+
+import os
+from pathlib import Path
+
+# Metodo moderno con pathlib (consigliato)
+cartella_script = Path(__file__).resolve().parent
+os.chdir(cartella_script)
+
+
+load_dotenv()
+MODEL_LOCAL = "qwen2.5:3b"
+SERPER_API_KEY = os.getenv('SERPER_API_KEY')
+if not SERPER_API_KEY:
+   print("Serper api key not set!")
+   sys.exit()
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+
+
+@dataclass
+class SectorResult:
+    sector: str | None
+    status: str                     # concordante | arbitrato_llm | priorita_regola | da_verificare | nessun_dato
+    declared_sector: str | None = None
+    scraped_sectors: list[str] = field(default_factory=list)
+    confidence: float | None = None
+    reason: str = ""
+    rag_top: str | None = None          # settore migliore secondo il RAG
+    rag_agrees: bool | None = None      # il RAG concorda col settore scelto?
+
+    def to_dict(self):
+        return asdict(self)
+from collections import Counter
+import re
+
+def apply_institutional_rules(
+    company_name: str,
+    sectors: list[str],
+    declared_code: str | None = None,
+    scraped_codes: list[str] | None = None,
+) -> tuple[str, str] | None:
+  """Applica regole deterministiche di dominio ACN/NIS2 su denominazione e codici ATECO
+
+  prima del RAG e dell'arbitraggio LLM.
+  Restituisce (settore_assegnato, motivazione) oppure None.
+  """
+  if not company_name:
+    return None
+
+  name_clean = re.sub(r"\s+", " ", company_name).strip()
+  name_low = name_clean.lower()
+
+  # Escludi società di capitali (S.p.A., S.r.l., S.a.s., S.n.c.) dalle regole su studi/associazioni
+  is_societa_capitali = bool(
+      re.search(
+          r"\b(s\.?p\.?a\.?|s\.?r\.?l\.?|s\.?a\.?s\.?|s\.?n\.?c\.?|s\.?c\.?p\.?a\.?|holding)\b",
+          name_low,
+      )
+  )
+
+  # 1. PUBBLICHE AMMINISTRAZIONI (Centrale vs Locale)
+  pa_centrale_patterns = [
+      r"^ministero\b",
+      r"^presidenza del consiglio",
+      r"^agenzia delle\b",
+      r"^agenzia per\b",
+      r"^autorità\b",
+      r"^inps\b",
+      r"^inail\b",
+      r"^istat\b",
+  ]
+  pa_locale_patterns = [
+      r"^comune di\b",
+      r"^provincia di\b",
+      r"^città metropolitana di\b",
+      r"^regione\b",
+      r"^consiglio regionale\b",
+      r"^giunta regionale\b",
+      r"^unione dei comuni\b",
+      r"^comunità montana\b",
+  ]
+
+  if not is_societa_capitali:
+    if any(re.search(p, name_low) for p in pa_centrale_patterns):
+      target = (
+          "Pubblica amministrazione centrale"
+          if "Pubblica amministrazione centrale" in sectors
+          else "Pubblica amministrazione"
+      )
+      if target in sectors:
+        return (
+            target,
+            "regola deterministica: ente della Pubblica Amministrazione"
+            " centrale",
+        )
+
+    if any(re.search(p, name_low) for p in pa_locale_patterns):
+      # Usa 'Pubblica amministrazione locale' se presente nella tassonomia, altrimenti fallback PA
+      for cand in (
+          "Pubblica amministrazione locale",
+          "Pubblica amministrazione",
+          "Pubblica amministrazione centrale",
+      ):
+        if cand in sectors:
+          return (
+              cand,
+              "regola deterministica: ente della Pubblica Amministrazione"
+              " locale/territoriale",
+          )
+
+  # 2. ASSOCIAZIONI, FEDERAZIONI, SINDACATI E PATRONATI -> Organizzazioni associative
+  assoc_patterns = [
+      r"\bassociazione\b",
+      r"\bfederazione\b",
+      r"^fed\.?\s*naz\.?",
+      r"\bfederagenti\b",
+      r"\bfedespedi\b",
+      r"\bpatronato\b",
+      r"\bsindacato\b",
+      r"\bpro loco\b",
+      r"\ba\.?s\.?d\.?\b",
+      r"\ba\.?p\.?s\.?\b",
+      r"\bconfederazione\b",
+  ]
+  if not is_societa_capitali and "Organizzazioni associative" in sectors:
+    if any(re.search(p, name_low) for p in assoc_patterns):
+      return (
+          "Organizzazioni associative",
+          "regola deterministica: associazione/federazione di categoria,"
+          " sportiva o ente associativo",
+      )
+
+  # 3. STUDI PRIVATI, AVVOCATI, COMMERCIALISTI, INGEGNERIA, ARCHITETTURA -> Altre società private
+  # Verifica sia per denominazione (escluse S.p.A./S.r.l.) sia per ATECO divisioni 69 (legale/contabile) e 71.1 (architettura/ingegneria)
+  studio_patterns = [
+      r"\bstudio\s+(associato|legale|commerciale|tributario|tecnico|di"
+      r" ingegneria|di architettura)\b",
+      r"^studio\b",
+      r"^avv\.?\b",
+      r"^avvocato\b",
+      r"^dott\.?\s*(comm\.?)?\b",
+      r"^dr\.?\b",
+      r"^arch\.?\b",
+      r"^ing\.?\b",
+  ]
+  all_codes = [c for c in ([declared_code] + (scraped_codes or [])) if c]
+  has_prof_ateco = any(
+      str(c).startswith(("69.1", "69.2", "71.11", "71.12")) for c in all_codes
+  )
+
+  if "Altre società private" in sectors:
+    if (
+        not is_societa_capitali
+        and any(re.search(p, name_low) for p in studio_patterns)
+    ) or (not is_societa_capitali and has_prof_ateco):
+      return (
+          "Altre società private",
+          "regola deterministica: studio professionale privato / attività"
+          " legale, contabile, ingegneria o architettura",
+      )
+
+  return None
+
+# 1. Regex ancorata alla parola "ATECO" (ignora "codice REA", "codice fiscale", ecc.)
+_ATECO_REGEX = re.compile(
+    r"(?:cod\.?\s*|codice\s+)?ateco[^\d]{0,12}(\d{2}(?:\.\d{1,2}){1,2}|\d{6})\b",
+    re.IGNORECASE,
+)
+
+
+def _estrai_e_ordina_ateco(testi: list[str]) -> list[str]:
+  trovati = []
+  for testo in testi:
+    # Rimuove menzioni esplicite del codice REA (es. "REA è il RM 641717")
+    testo_pulito = re.sub(
+        r"REA\s*(?:è\s*il\s*)?[A-Z]{2}\s*\d+", "", testo, flags=re.IGNORECASE
+    )
+    for m in _ATECO_REGEX.finditer(testo_pulito):
+      code = m.group(1)
+      if "." not in code and len(code) == 6:
+        code = f"{code[:2]}.{code[2:4]}.{code[4:6]}"
+      # Controllo validità divisione ATECO (01..99)
+      if 1 <= int(code[:2]) <= 99:
+        trovati.append(code)
+
+  if not trovati:
+    return []
+
+  conteggi = Counter(trovati)
+  # Ordina prima per specificità (sottocategoria a 6 cifre), poi per frequenza
+  return sorted(
+      conteggi.keys(),
+      key=lambda c: (len(c), conteggi[c]),
+      reverse=True,
+  )
+
+
+def cerca_ateco_serper(
+    denominazione: str,
+    partita_iva: str | None = None,
+    provincia: str | None = None,
+    api_key: str = SERPER_API_KEY,
+) -> dict:
+  url = "https://google.serper.dev/search"
+  headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
+
+  prov_clean = (
+      str(provincia).strip()
+      if provincia and str(provincia).lower() not in ("none", "nan")
+      else ""
+  )
+  piva_raw = (
+      re.sub(r"\D", "", str(partita_iva))
+      if partita_iva and str(partita_iva) not in ("N/D", "None", "nan", "")
+      else ""
+  )
+  piva_clean = piva_raw.zfill(11) if 8 <= len(piva_raw) <= 11 else piva_raw
+
+  nome_base = re.split(r"\bDI\b|,", denominazione, flags=re.IGNORECASE)[
+      0
+  ].strip()
+  if len(nome_base) < 6:
+    nome_base = denominazione[:65]
+
+  portali_ateco = (
+      "(site:ufficiocamerale.it OR site:reportaziende.it OR"
+      " site:fatturatoitalia.it OR site:registroaziende.it)"
+  )
+
+  queries = []
+  if len(piva_clean) >= 8:
+    queries.append(f'{portali_ateco} "{piva_clean}" "ATECO"')
+    queries.append(f'"{piva_clean}" "Codice Ateco"')
+  queries.append(f'{portali_ateco} "{nome_base}" {prov_clean} "ATECO"'.strip())
+
+  snippets = []
+  testi_raccolti = []
+
+  for q in queries:
+    payload = {"q": q, "gl": "it", "hl": "it", "num": 5}
+    try:
+      resp = requests.post(url, headers=headers, json=payload, timeout=10)
+      resp.raise_for_status()
+      data = resp.json()
+
+      for item in data.get("organic", []):
+        title = item.get("title", "")
+        snippet = item.get("snippet", "")
+        link = item.get("link", "")
+        testo = f"{title} - {snippet}"
+
+        snippets.append(f"- [{link}] {testo}")
+        testi_raccolti.append(testo)
+
+      # Si ferma appena trova almeno un codice ATECO valido nei risultati della query
+      if _estrai_e_ordina_ateco(testi_raccolti):
+        break
+    except Exception as e:
+      print(f"[ERRORE SERPER ATECO] Query '{q}': {e}")
+
+  unici = _estrai_e_ordina_ateco(testi_raccolti)
+  return {
+      "ateco_estratti": unici,
+      "ateco_primario": unici[0] if unici else None,
+      "snippets": "\n".join(snippets[:5]),
+  }
+
+def summarize_activity_slm(
+    company_name: str,
+    evidence_text: str,
+    model: str = MODEL_LOCAL,
+    url: str = OLLAMA_URL,
+    timeout: int = 60,
+) -> str:
+  """Distilla dal testo web una descrizione tecnica oggettiva (1-2 frasi)
+
+  nello stile delle declaratorie ATECO, pronta per l'embedding RAG.
+  """
+  if not evidence_text or not evidence_text.strip():
+    return ""
+
+  prompt = (
+      #f"Azienda: {company_name}\n"
+      f'Testo estratto dal web:\n"""{evidence_text[:3000]}"""\n\n'
+      "Scrivi SOLO una descrizione tecnica e oggettiva di massimo 1 frase che"
+      " indichi l'attività economica principale o i"
+      " servizi erogati da questa azienda.\n"
+      "REGOLE:"
+      "- Mantieni sempre la natura giuridica o settoriale dell'attività se presente (es. assicurativa, bancaria, sanitaria, di trasporto, manifatturiera)"
+      "- NON nominare mai l'azienda, la ragione sociale o i clienti/destinatari.\n"
+      "- Inizia direttamente con l'attività in forma nominale o all'infinito"
+      " (es. 'Progettazione e fornitura di...', 'Fabbricazione di...',"
+      " 'Erogazione di servizi di...').\n"
+      "- Usa un linguaggio tecnico e oggettivo come una voce Istat ATECO.\n"
+      "- Rispondi solo con la declaratoria."
+  )
+
+  try:
+    r = requests.post(
+        url,
+        timeout=timeout,
+        json={
+            "model": model,
+            "stream": False,
+            "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 180, "repeat_penalty": 1.15},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Sei un analista camerale. Sintetizza l'attività"
+                        " economica reale di un'impresa in italiano formale"
+                        " ed essenziale."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+        },
+    )
+    r.raise_for_status()
+    sintesi = r.json()["message"]["content"].strip()
+    return re.sub(r"\s+", " ", sintesi)
+  except Exception:
+    # Fallback sicuro se Ollama non risponde
+    return ""
+
+# ----------------------------------------------------------------------- LLM locale
+def ask_llm(site_text: str, declared: dict | None, scraped: list[dict], sectors: list[str],
+            model: str = MODEL_LOCAL, url: str = OLLAMA_URL, timeout: int = 120,
+            rag: dict | None = None) -> dict:
+    """declared = {"code","title","sector"}; scraped = [{"code","title","sector"}, ...]"""
+    schema = {
+        "type": "object",
+        "properties": {
+            "settore": {"type": "string", "enum": sectors},
+            "confidenza": {"type": "number"},
+            "motivo": {"type": "string"},
+        },
+        "required": ["settore", "confidenza", "motivo"],
+    }
+    fmt = lambda c: f"- {c['code']} {c.get('title', '')} -> {c.get('sector')}"
+    rag_txt = ""
+    if rag and rag.get("codes"):
+        rag_txt = ("Attività simili trovate nel database ATECO (ricerca semantica sul testo del sito):\n"
+                   + "\n".join(f"- {c['descrizione']} -> {c['settore']} (sim. {c['similarita']})"
+                               for c in rag["codes"][:5]) + "\n\n")
+    prompt = (
+        "Classifica il settore merceologico dell'azienda in base all'attività REALE descritta nel testo.\n"
+        f"Settori ammessi: {', '.join(sectors)}.\n\n"
+        "ATECO dichiarato al Registro Imprese (può essere sbagliato o obsoleto):\n"
+        f"{fmt(declared) if declared else '- non disponibile'}\n\n"
+        "ATECO suggeriti dal sito:\n"
+        f"{chr(10).join(fmt(c) for c in scraped) or '- nessuno'}\n\n"
+        f"{rag_txt}"
+        f"Testo del sito (estratto):\n\"\"\"{site_text[:3000]}\"\"\"\n\n"
+        "Scegli il settore che descrive l'attività prevalente. Motivo: max 2 frasi."
+        "REGOLE"
+        "Assegna 'Pubblica amministrazione centrale' o 'Pubblica amministrazione locale' SOLO se il soggetto è realmente un Ministero, Comune, Regione, Agenzia pubblica o Ente pubblico non economico; MAI a società di capitali private (S.p.A., S.r.l.) che vendono software, servizi o forniture alla PA."
+        "Quando l'ATECO dichiarato e l'ATECO camerale concordano sullo stesso settore (es. entrambi Tecnologico), confermalo a meno che il sito non dimostri chiaramente che il codice ATECO è solo di una holding finanziaria ('Altre società private') o palesemente obsoleto."
+    )
+    r = requests.post(url, timeout=timeout, json={
+        "model": model, "stream": False, "format": schema,
+        "options": {"temperature": 0, "num_ctx": 4096},
+        "messages": [
+            {"role": "system", "content": "Sei un classificatore di settori economici. Rispondi solo in JSON."},
+            {"role": "user", "content": prompt},
+        ],
+    })
+    r.raise_for_status()
+    out = json.loads(r.json()["message"]["content"])
+    if out.get("settore") not in sectors:           # cintura e bretelle
+        raise ValueError(f"settore fuori elenco: {out.get('settore')!r}")
+    return out
+
+
+# --------------------------------------------------------------------------- core
+def resolve_sector(
+    declared_code: str | None,
+    scraped_codes: Iterable[str],
+    map_sector: Callable[[str], str | None],
+    sectors: list[str],
+    site_text: str = "",
+    title_of: Callable[[str], str] | None = None,
+    use_llm: bool = True,
+    model: str = MODEL_LOCAL,
+    priority: str = "declared",            # "declared" | "scraped" in assenza di LLM
+    pa_rule: Callable[[], str | None] | None = None,
+    rag: dict | None = None,               # output di rag_evidence(): evidenza semantica dal testo del sito
+    rag_top_n: int = 3,                    # quanti settori RAG entrano tra i candidati dell'LLM
+) -> SectorResult:
+    """
+    map_sector : la tua funzione ATECO -> settore (None se il codice non è mappabile)
+    sectors    : elenco chiuso delle etichette ammesse (serve a vincolare l'LLM)
+    pa_rule    : opzionale, es. lambda: "Pubblica Amministrazione Centrale" se IPA/forma giuridica
+                 lo indicano; ha precedenza su tutto
+    """
+    if pa_rule and (s := pa_rule()):
+      return SectorResult(s, "concordante", reason="regola PA (forma giuridica/IPA)")
+
+    title_of = title_of or (lambda c: "")
+    mapper_obj = getattr(map_sector, "__self__", None)
+
+    # 1. ATECO dichiarato (sempre ATECO 2022)
+    if mapper_obj and hasattr(mapper_obj, "map_declared_2022"):
+      decl_sector = (
+          mapper_obj.map_declared_2022(declared_code) if declared_code else None
+      )
+      decl_title = (
+          mapper_obj.title_of_2022(declared_code) if declared_code else ""
+      )
+    else:
+      decl_sector = map_sector(declared_code) if declared_code else None
+      decl_title = title_of(declared_code) if declared_code else ""
+
+    # 2. ATECO scraped (sempre ATECO 2025 -> transcodifica Istat 1:N)
+    scraped = []
+    if mapper_obj and hasattr(mapper_obj, "map_scraped_2025_candidates"):
+      for c in dict.fromkeys(scraped_codes):
+        cands = mapper_obj.map_scraped_2025_candidates(c)
+        tit25 = mapper_obj.title_of_2025(c)
+        if cands:
+          for s in cands:
+            scraped.append({"code": c, "title": tit25, "sector": s})
+        else:
+          scraped.append({"code": c, "title": tit25, "sector": None})
+    else:
+      scraped = [
+          {"code": c, "title": title_of(c), "sector": map_sector(c)}
+          for c in dict.fromkeys(scraped_codes)
+      ]
+
+    scr_sectors = [x["sector"] for x in scraped if x["sector"]]
+    
+    res = SectorResult(None, "nessun_dato", decl_sector, scr_sectors)
+    rag_scores = (rag or {}).get("scores") or {}
+    res.rag_top = (rag or {}).get("top")
+    rag_cands = list(rag_scores)[:rag_top_n]
+
+    def _finish(r: SectorResult) -> SectorResult:
+        if r.rag_top and r.sector:
+            r.rag_agrees = (r.sector == r.rag_top)
+        return r
+
+    if not decl_sector and not scr_sectors:
+        res.reason = "nessun codice mappabile"
+        if rag_cands:                       # nessun codice: il RAG è l'unica evidenza
+            res.sector, res.status = rag_cands[0], "da_verificare"
+            res.reason = "nessun codice mappabile; settore dal solo RAG"
+        return _finish(res)
+
+    # --- caso 1: tutte le fonti puntano allo stesso settore
+    all_s = set(scr_sectors) | ({decl_sector} if decl_sector else set())
+
+    # --- Verifica empirica tramite LLM (sempre attiva se use_llm=True e c'è evidenza web)
+    if use_llm and site_text.strip():
+      try:
+        declared = (
+            {
+                "code": declared_code,
+                "title": decl_title,
+                "sector": decl_sector,
+            }
+            if decl_sector
+            else None
+        )
+        # Se c'è il RAG restringe ai settori delle fonti + Top-N del RAG; altrimenti usa tutto l'elenco
+        candidates = (
+            list(dict.fromkeys(list(all_s) + rag_cands))
+            if rag_cands
+            else sectors
+        )
+        out = ask_llm(site_text, declared, scraped, candidates, model, rag=rag)
+        res.sector = out["settore"]
+        res.confidence = out.get("confidenza")
+        res.reason = out.get("motivo", "")
+
+        # Distingue se l'LLM conferma l'ATECO concordante o lo rettifica/integra
+        if len(all_s) == 1 and decl_sector and scr_sectors and res.sector in all_s:
+          res.status = "concordante_verificato_llm"
+        elif res.sector not in all_s:
+          res.status = (
+              "rettificato_llm"
+              if not rag_cands
+              else "arbitrato_llm"
+          )
+          res.reason = (
+              f"ATECO ({', '.join(all_s)}) non coerente con attività reale: "
+              + res.reason
+          )
+        else:
+          res.status = "arbitrato_llm"
+
+        return _finish(res)
+      except (
+          requests.RequestException,
+          ValueError,
+          KeyError,
+          json.JSONDecodeError,
+      ) as e:
+        res.reason = f"LLM non disponibile ({type(e).__name__}); "
+
+    # --- Fallback deterministico (solo se use_llm=False, evidence_ok=False o errore Ollama)
+    if len(all_s) == 1 and decl_sector and scr_sectors:
+      res.sector, res.status, res.confidence = all_s.pop(), "concordante", 1.0
+      return _finish(res)
+
+    if not decl_sector or not scr_sectors:
+      res.sector = decl_sector or Counter(scr_sectors).most_common(1)[0][0]
+      res.status = "da_verificare"
+      res.reason += "una sola fonte disponibile"
+      return _finish(res)
+
+    if res.rag_top in all_s:
+      res.sector, res.status = res.rag_top, "arbitrato_rag"
+      res.confidence = rag_scores.get(res.rag_top)
+      res.reason += (
+          f"fonti discordanti, deciso dal RAG (margine {rag.get('margin')})"
+      )
+      return _finish(res)
+
+    scr_top = Counter(scr_sectors).most_common(1)[0][0]
+    res.sector = decl_sector if priority == "declared" else scr_top
+    res.status = "da_verificare"
+    res.reason += f"fonti discordanti, applicata priorità '{priority}'"
+    return _finish(res)
+
+# ------------------------------------------------------------------------- demo
+filepath = "temp/ottobre_indef_scraped.csv"
+file_ateco = "temp/ateco_settori_corretto_bonificato.xlsx"
+file_ateco_sintesi = "temp/Aggiornamento-2026-Tavola-raccordo-bidirezionale-ATECO-2025-ATECO-2022-italiano.xlsx"
+out_csv = "temp/risultati.csv"
+out_jsonl = "temp/risultati.jsonl"
+
+if __name__ == "__main__":
+  db = CsvDB(filepath)
+  lista_guid = list(db.all_ids())
+  print(f"Totale record da elaborare: {len(lista_guid)}")
+
+  mapper = Ateco25SectorMapper(file_ateco, file_ateco_sintesi)
+  sectors = mapper.sectors
+
+  rag_retriever = AtecoRagRetriever(
+      chroma_dir=CHROMA_DIR,
+      collection_name=COLLECTION_NAME,
+      model_name=EMBED_MODEL_NAME,
+  )
+  print("Chroma count:", rag_retriever.collection.count())
+
+  risultati = []
+  os.makedirs("temp", exist_ok=True)
+
+  with open(out_jsonl, "w", encoding="utf-8") as f_jsonl:
+    for idx, guid in enumerate(lista_guid[-13:], start=1):
+      r = db.get(guid)
+      denom = r.get("denominazione") or ""
+      piva = r.get("partita_iva")
+      comune = r.get("comune") or r.get("provincia")
+      ateco_orig = r.get("codice_ateco")
+
+      fasttrack = r0_classifica(r)
+      if fasttrack['stato']=='risolto':
+        print(fasttrack)
+        continue
+      print("escalation required for:",fasttrack)  
+      ateco_found = cerca_ateco_serper(
+          denom, partita_iva=piva, provincia=comune, api_key=SERPER_API_KEY
+      )
+      ev = get_web_evidence(denom, api_key=SERPER_API_KEY, comune=comune)
+
+      sintesi_slm = ""
+      if ev.get("evidence_ok"):
+        sintesi_slm = summarize_activity_slm(
+            denom, ev["evidence_text"], model=MODEL_LOCAL
+        )
+
+      testo_rag = (
+          sintesi_slm or ev.get("site_text") or ev.get("evidence_text") or ""
+      )
+      rag_out = (
+          rag_retriever.evidence(
+              testo_rag, top_k=8, map_sector=mapper.map_sector
+          )
+          if testo_rag.strip()
+          else None
+      )
+
+      # Applica regole deterministiche istituzionali (PA, Associazioni/Federazioni, Studi privati)
+      inst_hit = apply_institutional_rules(
+          denom, sectors, ateco_orig, ateco_found["ateco_estratti"]
+      )
+
+      esito = resolve_sector(
+          declared_code=ateco_orig,
+          scraped_codes=ateco_found["ateco_estratti"],
+          map_sector=mapper.map_sector,
+          sectors=sectors,
+          site_text=ev.get("evidence_text", "") if ev.get("evidence_ok") else "",
+          title_of=mapper.title_of,
+          use_llm=True,
+          model=MODEL_LOCAL,
+          pa_rule=(lambda: inst_hit[0]) if inst_hit else None,
+          rag=rag_out,
+      )
+
+      if inst_hit:
+        esito.status = "regola_istituzionale"
+        esito.reason = inst_hit[1]
+        esito.confidence = 1.0
+        if esito.rag_top and esito.sector:
+          esito.rag_agrees = esito.sector == esito.rag_top
+
+      row_dict = {
+          "guid": guid,
+          "denominazione": denom,
+          "ateco_anagrafica": ateco_orig if pd.notna(ateco_orig) else "",
+          "ateco_scraped": json.dumps(
+              ateco_found["ateco_estratti"], ensure_ascii=False
+          ),
+          "sintesi_slm": sintesi_slm,
+          **esito.to_dict(),
+      }
+      risultati.append(row_dict)
+
+      f_jsonl.write(json.dumps(row_dict, ensure_ascii=False) + "\n")
+      f_jsonl.flush()
+
+      print(
+          f"[{idx}/{len(lista_guid)}] {denom} -> {esito.sector} "
+          f"({esito.status}) | rag_top={esito.rag_top} | rag_agrees={esito.rag_agrees}"
+      )
+
+  df_out = pd.DataFrame(risultati)
+  df_out.to_csv(out_csv, sep=";", index=False, encoding="utf-8-sig")
+  print(f"\nSalvataggio completato: {len(df_out)} record in '{out_csv}'.")
+  print("\nDistribuzione status:")
+  print(df_out["status"].value_counts())
+  print("\nDistribuzione settori:")
+  print(df_out["sector"].value_counts())

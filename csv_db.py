@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Optional
+import sys
 
 import pandas as pd
 
@@ -127,7 +128,13 @@ class CsvDB:
         else:
             read_kw["sep"] = None
             read_kw["engine"] = "python"  # sep=None con engine python: rileva da solo virgola/punto e virgola/tab
-        self.df = pd.read_csv(path, **read_kw)
+        if path.endswith('csv'): 
+            self.df = pd.read_csv(path, **read_kw)
+        elif path.endswith('xlsx'):
+            self.df = pd.read_excel(path)
+        else:
+            print(f"invalid path {path}")
+            sys.exit()
         self.df.columns = [c.strip() for c in self.df.columns]
 
         self.map = dict(column_map) if column_map else guess_column_map(self.df.columns)
