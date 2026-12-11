@@ -276,6 +276,7 @@ def r0_classifica(record: Mapping[str, Any], web_snippets: str | None = None,
                        vanno sempre in escalation (spento per default).
     """
     nome = norm(record.get("denominazione"))
+    id = record.get("guid") if record.get("guid") else record.get("guid_holistic")
     flags: list[str] = []
     fl = _flags(record, flags)
     if not nome:
@@ -337,6 +338,9 @@ def r0_classifica(record: Mapping[str, Any], web_snippets: str | None = None,
     if stato == "escalation":
         return _out("escalation", regola=r.id, flags=flags, hint=[r.settore], altre=altre,
                     motivo=f"{r.id}: i flag del dataset smentiscono la regola")
+    print("r:",r)
+    guid ={"guid":id}
+
     return _out(stato, r.settore, r.id, conf, flags, altre=altre,
                 motivo=f"{r.id} (punteggio {s})")
 

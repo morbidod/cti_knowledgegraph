@@ -566,108 +566,160 @@ file_ateco_sintesi = "temp/Aggiornamento-2026-Tavola-raccordo-bidirezionale-ATEC
 out_csv = "temp/risultati.csv"
 out_jsonl = "temp/risultati.jsonl"
 
+# ============================================================================ PIPELINE INTEGRATA
+# Collega i TUOI componenti (CsvDB, cerca_ateco_serper, get_web_evidence, AtecoRagRetriever, mapper)
+# al motore a regole R0-R11:  r0_denominazione -> costruisci_segnali -> decisione_settore -> pipeline_finale.
+# Richiede nella stessa cartella: r0_denominazione.py, rag_evidence.py, costruisci_segnali.py,
+# decisione_settore.py, pipeline_finale.py (e real_activity.py solo se USA_SINTESI_SLM = False).
+USA_SINTESI_SLM = True        # True: usa la TUA summarize_activity_slm (declaratoria per il RAG); False: real_activity.summarize_activity
+OUT_DIR = "temp/pipeline"
+
+
+class _Match:
+    def __init__(self, sector, confidence, method="", note=""):
+        self.sector, self.confidence, self.method, self.note, self.candidates = sector, confidence, method, note, []
+
+
+class _Sector2022:
+    """dict-like cifre->settore sul tuo ATECO 2022 (usa map_declared_2022 del tuo mapper)."""
+    def __init__(self, m): self.m = m
+
+    @staticmethod
+    def _fmt(k: str) -> str:
+        return {2: k, 3: f"{k[:2]}.{k[2:]}", 4: f"{k[:2]}.{k[2:]}", 5: f"{k[:2]}.{k[2:4]}.{k[4:]}",
+                6: f"{k[:2]}.{k[2:4]}.{k[4:]}"}.get(len(k), k)
+
+    def get(self, k, default=None):
+        try:
+            v = self.m.map_declared_2022(self._fmt(k))
+        except Exception:
+            v = None
+        return v or default
+
+    def __contains__(self, k): return self.get(k) is not None
+    def __getitem__(self, k):
+        v = self.get(k)
+        if v is None: raise KeyError(k)
+        return v
+
+
+class MapperAdapter:
+    """Espone al motore l'interfaccia (sectors, sector_of, lookup) sopra il tuo Ateco25SectorMapper."""
+    def __init__(self, m):
+        self.m, self.sectors = m, m.sectors
+        self.sector_of = getattr(m, "sector_of", None) or _Sector2022(m)
+
+    def lookup(self, code):
+        if hasattr(self.m, "lookup"):
+            return self.m.lookup(code)
+        try:
+            c = [s for s in self.m.map_scraped_2025_candidates(code) if s]
+        except Exception:
+            c = []
+        if not c:
+            return _Match(None, "nessuna", "nessun_candidato")
+        uniq = list(dict.fromkeys(c))
+        if len(uniq) == 1:
+            return _Match(uniq[0], "alta" if len(c) == 1 else "media", "raccordo_2025_2022")
+        return _Match(Counter(c).most_common(1)[0][0], "bassa", "raccordo_ambiguo", note=" | ".join(uniq))
+
+
+class ChromaAdapter:
+    """collection.query(query_texts=...) con lo STESSO modello con cui hai costruito l'indice (EMBED_MODEL_NAME)."""
+    def __init__(self, collection, model_name):
+        from sentence_transformers import SentenceTransformer
+        self.col, self.model_name = collection, model_name
+        self.model = SentenceTransformer(model_name)
+        self.prefix = "query: " if "e5" in model_name.lower() else ""
+        space = (collection.metadata or {}).get("hnsw:space")
+        if space not in (None, "cosine"):
+            print(f"[ATTENZIONE] metrica Chroma = {space}: la similarità (1 - distanza) vale solo per 'cosine'")
+
+    def query(self, query_texts, n_results, where=None, include=None):
+        emb = self.model.encode([self.prefix + t for t in query_texts], normalize_embeddings=True).tolist()
+        return self.col.query(query_embeddings=emb, n_results=n_results, where=where, include=include)
+
+
+def ateco_web_serper(record) -> list[str] | None:
+    """Adattatore per il motore: codici ATECO 2025 dal web (il primo = primario)."""
+    f = cerca_ateco_serper(record.get("denominazione") or "", partita_iva=record.get("partita_iva"),
+                           provincia=record.get("comune"), api_key=SERPER_API_KEY)
+    return f["ateco_estratti"] or None
+
+
+def riassumi_slm(nome, evidenza) -> dict:
+    s = summarize_activity_slm(nome, evidenza, model=MODEL_LOCAL)
+    return {"attivita_reale": s, "descrizioni_ateco": [s] if s else [], "evidenza_sufficiente": bool(s),
+            "possibile_omonimia": False}
+
+
+def carica_dataset(db: CsvDB) -> pd.DataFrame:
+    recs = []
+    for g in db.all_ids():
+        r = dict(db.get(g))
+        r["guid"] = g
+        r["comune"] = r.get("comune") or r.get("provincia")
+        recs.append(r)
+    return pd.DataFrame(recs)
+
+
+def main(argv=None) -> int:
+    import argparse
+    from costruisci_segnali import Contesto
+    from pipeline_finale import esegui
+    from r0_ipa import IpaIndex, r0_con_ipa
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, help="solo i primi N record da fare (prova)")
+    ap.add_argument("--ultimi", type=int, help="solo gli ultimi N record (come lista_guid[-13:])")
+    ap.add_argument("--ricomincia", action="store_true")
+    ap.add_argument("--gold", help="csv/xlsx con guid + settore_atteso")
+    ap.add_argument("--policy", choices=["entita", "gruppo"], default="entita")
+    ap.add_argument("--out", default=OUT_DIR)
+    ap.add_argument("--no-web", action="store_true")
+    a = ap.parse_args(argv)
+    print(filepath)
+    df_test=pd.read_csv(filepath)
+    print(df_test.columns)
+    df = carica_dataset(CsvDB(filepath))
+
+
+    sub = df[df["guid"].isin(["fa003051-9072-41e7-a2bf-8449964c5c85", "fae4b437-9acd-4db3-bc38-03ff25361ea6"])]
+    print("=== COLONNE E VALORI DA CSVDB ===")
+    print(sub[["guid", "denominazione", "codice_fiscale"] if "codice_fiscale" in df.columns else df.columns])
+
+    # 2. Verifica che IpaIndex abbia caricato i CF e trovi i record
+    ipa = IpaIndex.from_xlsx("temp/enti.xlsx")
+    print("\n=== INDICE IPA ===")
+    print("CF caricati:", len(ipa.by_cf))
+    for rec in sub.to_dict("records"):
+        print(rec["denominazione"], "-> lookup:", ipa.lookup(rec))
+        print("   esito r0_con_ipa:", r0_con_ipa(rec, ipa))
+    if a.ultimi:
+        df = df.tail(a.ultimi)
+    print(f"Totale record: {len(df)}")
+
+    mapper = Ateco25SectorMapper(file_ateco, file_ateco_sintesi)
+    rag = AtecoRagRetriever(chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME, model_name=EMBED_MODEL_NAME)
+    print("Chroma count:", rag.collection.count())
+
+    campi = Contesto(mapper=None).campi
+    campi["storico"] = next((c for c in ("settore_originario", "settore_holistic", "settore") if c in df.columns),
+                            campi["storico"])
+    import functools
+    from r0_ipa import IpaIndex, r0_con_ipa
+
+    # Dentro main():
+    ipa = IpaIndex.from_xlsx("temp/enti.xlsx")
+    r0_fn = functools.partial(r0_con_ipa, ipa=ipa)
+    ctx = Contesto(mapper=MapperAdapter(mapper), collection=ChromaAdapter(rag.collection, EMBED_MODEL_NAME),
+                   serper_key=SERPER_API_KEY, r0_fn=r0_fn, model=MODEL_LOCAL, ateco_web_fn=ateco_web_serper,
+                   riassumi_fn=riassumi_slm if USA_SINTESI_SLM else None, usa_web=not a.no_web, campi=campi)
+    gold = None
+    if a.gold:
+        gold = pd.read_excel(a.gold, dtype=str) if a.gold.endswith("xlsx") else pd.read_csv(a.gold, sep=None, engine="python", dtype=str)
+    esegui(df, ctx, a.out, a.policy, id_col="guid", limit=a.limit, ricomincia=a.ricomincia, gold=gold)
+    return 0
+
+
 if __name__ == "__main__":
-  db = CsvDB(filepath)
-  lista_guid = list(db.all_ids())
-  print(f"Totale record da elaborare: {len(lista_guid)}")
-
-  mapper = Ateco25SectorMapper(file_ateco, file_ateco_sintesi)
-  sectors = mapper.sectors
-
-  rag_retriever = AtecoRagRetriever(
-      chroma_dir=CHROMA_DIR,
-      collection_name=COLLECTION_NAME,
-      model_name=EMBED_MODEL_NAME,
-  )
-  print("Chroma count:", rag_retriever.collection.count())
-
-  risultati = []
-  os.makedirs("temp", exist_ok=True)
-
-  with open(out_jsonl, "w", encoding="utf-8") as f_jsonl:
-    for idx, guid in enumerate(lista_guid[-13:], start=1):
-      r = db.get(guid)
-      denom = r.get("denominazione") or ""
-      piva = r.get("partita_iva")
-      comune = r.get("comune") or r.get("provincia")
-      ateco_orig = r.get("codice_ateco")
-
-      fasttrack = r0_classifica(r)
-      if fasttrack['stato']=='risolto':
-        print(fasttrack)
-        continue
-      print("escalation required for:",fasttrack)  
-      ateco_found = cerca_ateco_serper(
-          denom, partita_iva=piva, provincia=comune, api_key=SERPER_API_KEY
-      )
-      ev = get_web_evidence(denom, api_key=SERPER_API_KEY, comune=comune)
-
-      sintesi_slm = ""
-      if ev.get("evidence_ok"):
-        sintesi_slm = summarize_activity_slm(
-            denom, ev["evidence_text"], model=MODEL_LOCAL
-        )
-
-      testo_rag = (
-          sintesi_slm or ev.get("site_text") or ev.get("evidence_text") or ""
-      )
-      rag_out = (
-          rag_retriever.evidence(
-              testo_rag, top_k=8, map_sector=mapper.map_sector
-          )
-          if testo_rag.strip()
-          else None
-      )
-
-      # Applica regole deterministiche istituzionali (PA, Associazioni/Federazioni, Studi privati)
-      inst_hit = apply_institutional_rules(
-          denom, sectors, ateco_orig, ateco_found["ateco_estratti"]
-      )
-
-      esito = resolve_sector(
-          declared_code=ateco_orig,
-          scraped_codes=ateco_found["ateco_estratti"],
-          map_sector=mapper.map_sector,
-          sectors=sectors,
-          site_text=ev.get("evidence_text", "") if ev.get("evidence_ok") else "",
-          title_of=mapper.title_of,
-          use_llm=True,
-          model=MODEL_LOCAL,
-          pa_rule=(lambda: inst_hit[0]) if inst_hit else None,
-          rag=rag_out,
-      )
-
-      if inst_hit:
-        esito.status = "regola_istituzionale"
-        esito.reason = inst_hit[1]
-        esito.confidence = 1.0
-        if esito.rag_top and esito.sector:
-          esito.rag_agrees = esito.sector == esito.rag_top
-
-      row_dict = {
-          "guid": guid,
-          "denominazione": denom,
-          "ateco_anagrafica": ateco_orig if pd.notna(ateco_orig) else "",
-          "ateco_scraped": json.dumps(
-              ateco_found["ateco_estratti"], ensure_ascii=False
-          ),
-          "sintesi_slm": sintesi_slm,
-          **esito.to_dict(),
-      }
-      risultati.append(row_dict)
-
-      f_jsonl.write(json.dumps(row_dict, ensure_ascii=False) + "\n")
-      f_jsonl.flush()
-
-      print(
-          f"[{idx}/{len(lista_guid)}] {denom} -> {esito.sector} "
-          f"({esito.status}) | rag_top={esito.rag_top} | rag_agrees={esito.rag_agrees}"
-      )
-
-  df_out = pd.DataFrame(risultati)
-  df_out.to_csv(out_csv, sep=";", index=False, encoding="utf-8-sig")
-  print(f"\nSalvataggio completato: {len(df_out)} record in '{out_csv}'.")
-  print("\nDistribuzione status:")
-  print(df_out["status"].value_counts())
-  print("\nDistribuzione settori:")
-  print(df_out["sector"].value_counts())
+    raise SystemExit(main())

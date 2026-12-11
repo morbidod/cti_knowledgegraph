@@ -119,12 +119,22 @@ class Ateco25SectorMapper:
     if not c:
       return []
 
+    # 1. Codici generici di divisione (es. 49.00.00 -> 49): usa direttamente la divisione bonificata
+    if re.match(r"^\d{2}(\.00){1,2}$", c):
+      div = c[:2]
+      if div in self.map_2022:
+        return [self.map_2022[div]]
+
+    # 2. Ricerca puntuale nella Tavola di Raccordo 2025 -> 2022
     if c in self.map_2025:
       return self.map_2025[c]
 
+    # 3. Risalita gerarchica: se arrivi alla divisione a 2 cifre, usa map_2022 (più pulito del raccordo 1:N di divisione)
     curr = c
     while len(curr) > 2:
       curr = curr[:-1].rstrip(".")
+      if len(curr) == 2 and curr in self.map_2022:
+        return [self.map_2022[curr]]
       if curr in self.map_2025:
         return self.map_2025[curr]
 
