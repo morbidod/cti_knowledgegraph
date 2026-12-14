@@ -108,3 +108,57 @@ class AtecoRagRetriever:
         "top": top_sector,
         "margin": margin,
     }
+  
+# if __name__=="__main__":
+#   CASI_TEST = [
+#     {
+#         "azienda": "Mse Solar Energy Italia S.r.l.",
+#         "atteso": "Energia",
+#         "query": "Gestione di progetti di ingegneria integrata per impianti fotovoltaici, eolici e sistemi di accumulo a batteria.",
+#     },
+#     {
+#         "azienda": "Mse Solar (query produttiva)",
+#         "atteso": "Energia",
+#         "query": "Sviluppo, costruzione e gestione di parchi fotovoltaici, impianti eolici e sistemi di accumulo energetico.",
+#     },
+#     {
+#         "azienda": "Cedacri S.p.A.",
+#         "atteso": "Tecnologico",
+#         "query": "Erogazione di servizi di outsourcing tecnologico specializzati nei settori bancario, finanziario e dei servizi, compresi core banking, facility management e soluzioni di antiriciclaggio.",
+#     },
+#     {
+#         "azienda": "E.p. - S.p.A.",
+#         "atteso": "Altre società private",
+#         "query": "Erogazione di servizi di ristorazione collettiva, fornitura di buoni pasto e gestione di impianti produttivi in ambito alimentare.",
+#     },
+#     {
+#         "azienda": "Eco Eridania S.p.A.",
+#         "atteso": "Società di servizi pubblici",
+#         "query": "Erogazione di servizi di raccolta, trasporto, stoccaggio e smaltimento di rifiuti speciali di origine sanitaria e industriale.",
+#     },
+#     {
+#         "azienda": "Hkstylecorp. S.r.l.",
+#         "atteso": "Tecnologico",
+#         "query": "Progettazione, realizzazione e gestione di infrastrutture IT, cybersecurity, cloud computing e assistenza tecnica.",
+#     },
+#     {
+#         "azienda": "Cse Consorzio Servizi Bancari",
+#         "atteso": "Tecnologico",
+#         "query": "Erogazione di servizi informatici, digitali e di full outsourcing per il settore finanziario.",
+#     },
+#     {
+#         "azienda": "Cineca Consorzio Interuniversitario",
+#         "atteso": "Tecnologico",
+#         "query": "Gestione di infrastrutture di supercalcolo e sviluppo di sistemi informativi per enti e università.",
+#     },
+#     {
+#         "azienda": "Cna Servizi Forlì - Cesena",
+#         "atteso": "Altre società private",
+#         "query": "Erogazione di servizi amministrativi, contabili, fiscali e di consulenza gestionale alle imprese.",
+#     },
+# ]
+
+# retriever = AtecoRagRetriever()
+# for caso in CASI_TEST:
+#   print(f"caso:{caso['azienda']} atteso:{caso['atteso']} top_k:{retriever.evidence(text=caso['query'],top_k=3)}\n\n")
+  

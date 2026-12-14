@@ -54,7 +54,20 @@ INSTRUMENTAL = {
     "66.3": "gestione fondi",
 }
 
+ENDPOINTS_LLM = {
+    "jan": {
+        "url": os.getenv("JAN_API_URL", "http://127.0.0.1:1337/v1/chat/completions"),
+        "model": os.getenv("JAN_MODEL", "Jan-v3_5-4B-Q4_K_M"),
+        "api_key": os.getenv("JAN_API_KEY", "LA_TUA_API_KEY"),
+    },
+    "ollama": {
+        "url": os.getenv("OLLAMA_OPENAI_URL", "http://127.0.0.1:11434/v1/chat/completions"),
+        "model": os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
+        "api_key": "ollama",
+    },
+}
 
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto")
 # ------------------------------------------------------------------------------ utils
 def _digits(c) -> str:
     return re.sub(r"\D", "", str(c or ""))
@@ -152,40 +165,100 @@ def build_evidence_text(name: str, web: dict, site_text: str, limit: int = 3800)
 
 
 # ----------------------------------------------------------------------------- 2. LLM
-def summarize_activity(name: str, evidence: str, model: str = "qwen2.5:3b", url: str = OLLAMA_URL,
-                       timeout: int = 120) -> dict:
-    schema = {
-        "type": "object",
-        "properties": {
-            "attivita_reale": {"type": "string"},
-            "descrizioni_ateco": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
-            "evidenza_sufficiente": {"type": "boolean"},
-            "possibile_omonimia": {"type": "boolean"},
-        },
-        "required": ["attivita_reale", "descrizioni_ateco", "evidenza_sufficiente", "possibile_omonimia"],
-    }
-    prompt = (
-        f"Azienda: {name}\n\n"
-        "Dal testo sotto, descrivi l'attività economica che l'azienda svolge DAVVERO, usando solo "
-        "informazioni presenti nel testo. Distingui con cura produzione, commercio all'ingrosso, "
-        "commercio al dettaglio e servizi.\n"
-        "- attivita_reale: 1-2 frasi.\n"
-        "- descrizioni_ateco: da 1 a 3 attività riscritte come titoli della classificazione ATECO "
-        "(brevi e generiche, es. \"Commercio all'ingrosso di prodotti alimentari\", "
-        "\"Programmazione informatica\").\n"
-        "- evidenza_sufficiente: false se il testo non dice cosa fa l'azienda.\n"
-        "- possibile_omonimia: true se il testo sembra parlare di aziende o persone diverse.\n\n"
-        f"Testo:\n\"\"\"{evidence}\"\"\""
-    )
-    r = requests.post(url, timeout=timeout, json={
-        "model": model, "stream": False, "format": schema,
-        "options": {"temperature": 0, "num_ctx": 4096},
-        "messages": [{"role": "system", "content": "Sei un analista di classificazioni economiche. Rispondi solo in JSON."},
-                     {"role": "user", "content": prompt}],
-    })
-    r.raise_for_status()
-    return json.loads(r.json()["message"]["content"])
 
+def summarize_activity(
+    company_name: str,
+    evidence_text: str,
+    model: str | None = None,
+    provider: str = LLM_PROVIDER,
+    timeout: int = 60,
+) -> dict:
+    """Restituisce il dict atteso da costruisci_segnali.py usando Jan AI o Ollama."""
+    sintesi = summarize_activity_slm(
+        company_name=company_name,
+        evidence_text=evidence_text,
+        provider=provider,
+        timeout=timeout,
+    )
+    return {
+        "attivita_reale": sintesi,
+        "descrizioni_ateco": [sintesi] if sintesi else [],
+        "evidenza_sufficiente": bool(sintesi),
+        "possibile_omonimia": False,
+    }
+
+
+
+
+
+def _chiama_chat_locale(messages: list[dict], provider: str = LLM_PROVIDER,
+                       max_tokens: int = 180, timeout: int = 60) -> str:
+    """Invia una richiesta OpenAI-compatible a Ollama o Jan AI (con fallback se provider='auto')."""
+    ordine = ["jan", "ollama"] if provider == "auto" else [provider]
+    ultimo_err = None
+
+    for prov in ordine:
+        cfg = ENDPOINTS_LLM[prov]
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {cfg['api_key']}",
+        }
+        payload = {
+            "model": cfg["model"],
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        try:
+            r = requests.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+            r.raise_for_status()
+            data = r.json()
+            return data["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            ultimo_err = e
+            continue
+
+    raise RuntimeError(f"Nessun server LLM locale ({ordine}) ha risposto: {ultimo_err}")
+
+
+def summarize_activity_slm(
+    company_name: str,
+    evidence_text: str,
+    provider: str = LLM_PROVIDER,
+    timeout: int = 60,
+) -> str:
+    """Distilla dal testo web una descrizione tecnica oggettiva (1 frase) in stile ATECO."""
+    if not evidence_text or not evidence_text.strip():
+        return ""
+
+    prompt = (
+        f'Testo estratto dal web:\n"""{evidence_text[:3000]}"""\n\n'
+        "Scrivi SOLO una descrizione tecnica e oggettiva di massimo 1 frase che "
+        "indichi l'attività economica principale o i servizi erogati da questa azienda.\n"
+        "REGOLE:\n"
+        "- Mantieni sempre la natura giuridica o settoriale dell'attività se presente (es. assicurativa, bancaria, sanitaria, di trasporto, manifatturiera).\n"
+        "- NON nominare mai l'azienda, la ragione sociale o i clienti/destinatari.\n"
+        "- Inizia direttamente con l'attività in forma nominale o all'infinito "
+        "(es. 'Progettazione e fornitura di...', 'Fabbricazione di...', 'Erogazione di servizi di...').\n"
+        "- Usa un linguaggio tecnico e oggettivo come una voce Istat ATECO.\n"
+        "- Rispondi solo con la declaratoria."
+    )
+
+    messages = [
+        {
+            "role": "system",
+            "content": "Sei un analista camerale. Sintetizza l'attività economica reale di un'impresa in italiano formale ed essenziale.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+
+    try:
+        sintesi = _chiama_chat_locale(messages, provider=provider, max_tokens=180, timeout=timeout)
+        return re.sub(r"\s+", " ", sintesi)
+    except Exception as e:
+        print(f"[WARN SLM] Sintesi fallita ({e})")
+        return ""
 
 # --------------------------------------------------------------------------- 3. verdetto
 @dataclass

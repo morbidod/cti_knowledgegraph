@@ -70,34 +70,49 @@ def cerca_candidati_ateco(descrizione_attivita_reale: str, top_k: int = 5) -> st
 
   return "\n".join(righe)
 
+_SEARCHER = None
+
+
 def get_web_searcher():
-    return GeminiGroundedSearch()
+    global _SEARCHER
+    if _SEARCHER is None:
+        _SEARCHER = GeminiGroundedSearch()
+    return _SEARCHER
 
-def google_search_company(company_name: str, query_focus: str) -> dict:
-  """Esegue una ricerca web mirata per scoprire servizi operativi e accreditamenti di un'azienda.
 
-  Args:
-      company_name: Denominazione dell'azienda.
-      query_focus: Argomento specifico della ricerca (es. 'servizi offerti',
-        'accreditamento AgID QTSP').
+def google_search_company(
+    company_name: str,
+    query_focus: str = "attività servizi chi siamo",
+    piva_o_cf: str = "",
+) -> dict:
+    """Esegue una ricerca web mirata per scoprire attività reale, sito ufficiale e identificativi di un'azienda.
 
-  Returns:
-      Dizionario con lista di risultati, snippet ed evidenze fattuali.
-  """
-  web_searcher=get_web_searcher()
-  if not web_searcher:
-    return {"status": "error", "message": "Ricerca web non disponibile."}
-  query = f"{company_name} {query_focus}"
-  results = web_searcher.search(query)
-  items = [
-      {
-          "title": getattr(r, "title", "Web"),
-          "url": getattr(r, "url", ""),
-          "snippet": getattr(r, "text", "")[:350],
-      }
-      for r in results[:4]
-  ]
-  return {"status": "success", "count": len(items), "results": items}
+    Args:
+        company_name: Denominazione dell'azienda.
+        query_focus: Argomento specifico della ricerca (es. 'attività servizi chi siamo').
+        piva_o_cf: Partita IVA o Codice Fiscale per disambiguare omonimie (opzionale).
+    """
+    web_searcher = get_web_searcher()
+    if not web_searcher:
+        return {"status": "error", "message": "Ricerca web non disponibile."}
+
+    parti = [company_name.strip()]
+    if piva_o_cf and piva_o_cf.strip():
+        parti.append(f'"{piva_o_cf.strip()}"')
+    if query_focus and query_focus.strip():
+        parti.append(query_focus.strip())
+
+    query = " ".join(parti)
+    results = web_searcher.search(query)
+    items = [
+        {
+            "title": getattr(r, "title", "Web"),
+            "url": getattr(r, "url", ""),
+            "snippet": getattr(r, "text", "")[:800],
+        }
+        for r in results[:6]
+    ]
+    return {"status": "success", "count": len(items), "results": items}
 
 if __name__ == '__main__':
   descrizione="Coltivazione di patate"

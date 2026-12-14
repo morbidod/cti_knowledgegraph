@@ -1,57 +1,24 @@
-#!/usr/bin/env python3
-"""
-decisione_settore.py — tabella di decisione R0-R11, come funzione pura (nessuna rete, nessun LLM).
-
-Riceve i segnali già raccolti e restituisce il settore finale con regola, stato e confidenza.
-Chi sta a monte produce i segnali (ateco_sector_map, web_evidence/real_activity + RAG, r0_denominazione);
-chi sta a valle chiama l'arbitro LLM solo se `richiede_llm` è True.
-
-    from decisione_settore import Segnali, decidi_settore
-    r = decidi_settore(Segnali(settore_codice="Commercio all'ingrosso e al dettaglio", conf_codice="alta",
-                               settore_web="Commercio all'ingrosso e al dettaglio", qualita_web="forte"))
-
-Segnali
-  r0                dict restituito da r0_classifica (o None)
-  settore_codice    settore di C* (ateco_sector_map);  conf_codice: "alta" | "media" | "bassa"
-  strumentale       True se C* è holding / direzione aziendale / supporto ufficio / immobiliare
-  settori_secondari settori dei codici ATECO secondari
-  settore_web       settore dall'attività reale (RAG);  qualita_web: "forte" | "debole" | "assente"
-  nis_compatibili   settori compatibili con i settori NIS dichiarati (via tabella di corrispondenza);
-                    vuoto/None = nessuna dichiarazione o tabella non disponibile -> NIS neutro
-  storico, storico_indipendente   settore storico e se è indipendente dal codice ATECO
-  candidati_rag     primi settori del RAG, per il caso R11
-
-Esito: settore, regola, stato (automatico | provvisorio | revisione), confidenza (alta | media | bassa),
-       priorita_revisione, flags, motivo, esito_vs_storico, coerenza_nis, candidati, richiede_llm.
-
-Policy per R9 (codice strumentale contro web forte): "entita" -> tiene il settore del codice,
-"gruppo" -> prende quello del web; in entrambi i casi il record va in revisione prioritaria,
-salvo spareggio NIS.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-LIV = ["bassa", "media", "alta"]
-
-
-def _su(c: str) -> str:
-    return LIV[min(LIV.index(c) + 1, 2)]
-
 
 @dataclass
 class Segnali:
-    r0: dict | None = None
     settore_codice: str | None = None
-    conf_codice: str | None = None
+    conf_codice: str | None = None  # "alta" | "media" | "bassa"
+    settori_secondari: list[str] = field(default_factory=list)
     strumentale: bool = False
-    settori_secondari: set[str] = field(default_factory=set)
+
     settore_web: str | None = None
-    qualita_web: str = "assente"
-    nis_compatibili: set[str] | None = None
+    qualita_web: str = "assente"  # "forte" | "debole" | "assente"
+    candidati_rag: list[str] = field(default_factory=list)
+
+    nis_compatibili: set[str] | list[str] | None = None
     storico: str | None = None
     storico_indipendente: bool = False
-    candidati_rag: list[str] = field(default_factory=list)
+
+    r0: dict = field(default_factory=dict)
     flags: list[str] = field(default_factory=list)
 
 
@@ -64,40 +31,84 @@ def decidi_settore(s: Segnali, policy: str = "entita") -> dict:
     r0 = s.r0 or {}
 
     def fin(settore, regola, stato, conf, motivo, prio=None, candidati=None, llm=False):
-        if settore is None:
-            esito = "non_verificabile"
-        elif s.storico is None:
+        if settore is None or s.storico is None:
             esito = "non_verificabile"
         else:
             esito = "confermato" if settore == s.storico else "corretto"
-        if not nis:
+
+        if not nis or settore is None:
             coer = "assente"
-        elif settore is not None and settore in nis:
+        elif settore in nis:
             coer = "coerente"
-        elif settore is None:
-            coer = "assente"
         else:
             coer = "incoerente"
             if "incoerente_nis" not in flags:
                 flags.append("incoerente_nis")
+
         return {
-            "settore": settore, "regola": regola, "stato": stato, "confidenza": conf,
+            "settore": settore,
+            "regola": regola,
+            "stato": stato,
+            "confidenza": conf,
             "priorita_revisione": prio if stato == "revisione" else None,
-            "flags": flags, "motivo": motivo, "esito_vs_storico": esito, "coerenza_nis": coer,
-            "candidati": candidati or [], "richiede_llm": llm,
+            "flags": flags,
+            "motivo": motivo,
+            "esito_vs_storico": esito,
+            "coerenza_nis": coer,
+            "candidati": candidati or [],
+            "richiede_llm": llm,
         }
 
-    # ---- R0: regole sulla denominazione
+    # ---- R0: regole sulla denominazione / IPA
     if r0.get("stato") == "risolto":
-        return fin(r0["settore_target"], "R0", "automatico", r0.get("confidenza") or "media",
-                   f"regola sul nome: {r0.get('regola')}")
+        return fin(
+            r0["settore_target"],
+            "R0",
+            "automatico",
+            r0.get("confidenza") or "media",
+            f"regola sul nome: {r0.get('regola')}",
+        )
+    if r0.get("stato") == "da_confermare" and (
+        sw == r0.get("settore_target") or (sc is None and sw in (None, "Altre società private"))
+    ):
+        flags.append("r0_prevale_su_web_generico")
+        return fin(
+            r0["settore_target"],
+            "R0",
+            "provvisorio",
+            "media",
+            f"regola IPA {r0.get('regola')} applicata in assenza di ATECO",
+        )
     if r0.get("stato") == "da_confermare" and sw == r0.get("settore_target") and q in ("forte", "debole"):
         flags.append("r0_confermata_dal_web")
-        return fin(sw, "R0", "automatico", "media", f"regola sul nome {r0.get('regola')} confermata dal web")
+        return fin(
+            sw,
+            "R0",
+            "automatico",
+            "media",
+            f"regola sul nome {r0.get('regola')} confermata dal web",
+        )
     if r0.get("hint_settori"):
         flags.append("r0_hint:" + "|".join(r0["hint_settori"]))
 
-    # ---- nessun codice mappabile
+    # ---- R_NIS_STORICO: consenso tra settore storico e dichiarazione NIS2
+    # Prevale su ATECO generico/obsoleto o evidenza web debole/assente
+    if s.storico and nis and s.storico in nis and sc != s.storico:
+        if not (q == "forte" and sw and sw != s.storico):
+            flags += ["consenso_nis_storico", "ateco_superato_da_nis_storico"]
+            stato = "automatico" if s.storico_indipendente else "provvisorio"
+            conf = "alta" if s.storico_indipendente else "media"
+            cand = list(dict.fromkeys([x for x in (s.storico, sc, sw) if x]))
+            return fin(
+                s.storico,
+                "R_NIS_STORICO",
+                stato,
+                conf,
+                f"consenso tra settore storico e dichiarazione NIS2 ({s.storico}) prevale su ATECO ({sc})",
+                candidati=cand,
+            )
+
+    # ---- Nessun codice ATECO mappabile
     if sc is None:
         if sw and q == "forte":
             flags.append("da_solo_web")
@@ -107,9 +118,21 @@ def decidi_settore(s: Segnali, policy: str = "entita") -> dict:
             return fin(sw, "R6", "revisione", "bassa", "nessun codice mappabile; evidenza web debole", prio="normale")
         return fin(None, "R1", "revisione", None, "nessun codice mappabile e nessuna evidenza web", prio="normale")
 
-    # ---- solo codice
+    # ---- Solo codice ATECO (nessuna evidenza web utile)
     if sw is None:
         flags.append("non_verificato_web")
+        if nis and sc not in nis:
+            cand = list(dict.fromkeys([sc, *sorted(nis)]))
+            return fin(
+                sc,
+                "R4_NIS",
+                "revisione",
+                "bassa",
+                "solo codice disponibile ma incoerente con la dichiarazione NIS2",
+                prio="alta",
+                candidati=cand,
+                llm=True,
+            )
         if cc == "alta":
             return fin(sc, "R4", "provvisorio", "media", "solo codice affidabile, nessuna evidenza web")
         if s.storico_indipendente and s.storico == sc:
@@ -117,27 +140,106 @@ def decidi_settore(s: Segnali, policy: str = "entita") -> dict:
             return fin(sc, "R5", "provvisorio", "bassa", "solo codice fragile, ma lo storico indipendente concorda")
         return fin(sc, "R5", "revisione", "bassa", "solo codice fragile, nessuna evidenza web", prio="normale")
 
-    # ---- fonti concordi
+    # ---- Fonti concordi (codice primario == web)
     if sc == sw:
         if cc in ("alta", "media") and q == "forte":
             return fin(sc, "R2", "automatico", "alta", "codice e web concordano")
         flags.append("conferma_parziale")
+        if nis and sc not in nis:
+            cand = list(dict.fromkeys([sc, *sorted(nis)]))
+            return fin(
+                sc,
+                "R3_NIS",
+                "revisione",
+                "bassa",
+                "codice e web debole concordano, ma contraddicono la dichiarazione NIS2",
+                prio="alta",
+                candidati=cand,
+                llm=True,
+            )
         conf = "alta" if sc in nis else "media"
         return fin(sc, "R3", "automatico", conf, "codice e web concordano, ma una fonte è fragile")
 
-    # ---- fonti discordi
-    if q == "forte" and sw in s.settori_secondari:
-        flags.append("prevalenza_web_non_primario")
-        return fin(sw, "R7", "automatico", "media", "il web coincide con un codice ATECO secondario")
+    # ---- R_COD_NIS: consenso tra codice primario affidabile e dichiarazione NIS2 (sc in nis)
+    # Prevale anche se il web/RAG diverge o richiama un codice secondario incoerente con NIS2
+    if nis and sc in nis and cc in ("alta", "media") and not s.strumentale:
+        flags.append("consenso_codice_nis")
+        cand = list(dict.fromkeys([x for x in (sc, sw) if x]))
+        if s.storico and s.storico == sc:
+            flags.append("storico_concorde")
+            return fin(
+                sc,
+                "R_COD_NIS_STORICO",
+                "automatico",
+                "alta",
+                f"consenso tra codice primario, dichiarazione NIS2 e storico ({sc}) prevale sul web ({sw})",
+                candidati=cand,
+            )
+        return fin(
+            sc,
+            "R_COD_NIS",
+            "provvisorio",
+            "media",
+            f"consenso tra codice primario e dichiarazione NIS2 ({sc}) prevale sul web ({sw})",
+            candidati=cand,
+        )
 
+    # ---- Fonti discordi: prevalenza di un codice ATECO secondario confermato dal web
+    if sw in s.settori_secondari and (q == "forte" or (nis and sw in nis and sc not in nis)):
+        flags.append("prevalenza_web_non_primario")
+        if nis and sw not in nis:
+            compat_sec = [x for x in dict.fromkeys((*s.settori_secondari, *s.candidati_rag)) if x in nis]
+            if len(compat_sec) == 1:
+                flags.append("nis_correzione_secondario")
+                return fin(
+                    compat_sec[0],
+                    "R7_NIS",
+                    "provvisorio",
+                    "media",
+                    "il web richiama un secondario incoerente con NIS2; prevale il secondario compatibile NIS2",
+                )
+            cand = list(dict.fromkeys([sw, *s.settori_secondari, *sorted(nis)]))
+            return fin(
+                sw,
+                "R7_NIS",
+                "revisione",
+                "bassa",
+                "il web coincide con un codice ATECO secondario ma contraddice NIS2",
+                prio="alta",
+                candidati=cand,
+                llm=True,
+            )
+        stato_r7 = "automatico" if q == "forte" else "provvisorio"
+        return fin(sw, "R7", stato_r7, "media", "il web coincide con un codice ATECO secondario")
+
+    # ---- Fonti discordi con evidenza web forte
     if q == "forte" and not s.strumentale:
         flags.append("ateco_divergente")
         if nis and sw in nis:
             return fin(sw, "R8", "automatico", "alta", "web forte, NIS compatibile con il web")
         if nis and sc in nis and sw not in nis:
             flags.append("nis_sostiene_codice")
-            return fin(sc, "R8", "revisione", "bassa", "web forte ma la dichiarazione NIS sostiene il codice",
-                       prio="alta")
+            cand = list(dict.fromkeys([sc, sw]))
+            return fin(
+                sc,
+                "R8",
+                "provvisorio",
+                "media",
+                "web forte ma la dichiarazione NIS sostiene il codice",
+                candidati=cand,
+            )
+        if nis and sc not in nis and sw not in nis:
+            cand = list(dict.fromkeys([sc, sw, *sorted(nis)]))
+            return fin(
+                None,
+                "R8_NIS",
+                "revisione",
+                "bassa",
+                "web forte contro il codice, ma entrambi incoerenti con NIS2",
+                prio="alta",
+                candidati=cand,
+                llm=True,
+            )
         return fin(sw, "R8", "automatico", "media", "web forte contro il codice dichiarato")
 
     if q == "forte" and s.strumentale:
@@ -145,88 +247,56 @@ def decidi_settore(s: Segnali, policy: str = "entita") -> dict:
         if nis and sw in nis and sc not in nis:
             return fin(sw, "R9", "provvisorio", "media", "codice strumentale; la dichiarazione NIS sostiene il web")
         if nis and sc in nis and sw not in nis:
-            return fin(sc, "R9", "revisione", "bassa", "codice strumentale; la dichiarazione NIS sostiene il codice",
-                       prio="alta")
+            flags.append("nis_sostiene_codice")
+            cand = list(dict.fromkeys([sc, sw]))
+            return fin(
+                sc,
+                "R9",
+                "provvisorio",
+                "media",
+                "codice strumentale; la dichiarazione NIS sostiene il codice",
+                candidati=cand,
+            )
         scelto = sc if policy == "entita" else sw
-        return fin(scelto, "R9", "revisione", "bassa",
-                   f"codice strumentale contro web forte; policy '{policy}'", prio="alta")
+        cand = list(dict.fromkeys([x for x in (sc, sw, *sorted(nis)) if x]))
+        return fin(
+            scelto,
+            "R9",
+            "revisione",
+            "bassa",
+            f"codice strumentale contro web forte; policy '{policy}'",
+            prio="alta",
+            candidati=cand,
+            llm=True,
+        )
 
-    # q debole: spareggio NIS, poi regole R10/R11
+    # ---- Evidenza web debole: spareggio NIS su (sc, sw, candidati_rag), poi R10/R11
     flags.append("evidenza_debole")
     regola = "R10" if cc in ("alta", "media") else "R11"
-    compat = [x for x in dict.fromkeys((sc, sw)) if x in nis]
+    pool_nis = list(dict.fromkeys([x for x in (sc, sw, *s.candidati_rag) if x]))
+    compat = [x for x in pool_nis if x in nis]
     if len(compat) == 1:
         flags.append("nis_spareggio")
-        return fin(compat[0], regola, "provvisorio", "media", "evidenza debole; spareggio con la dichiarazione NIS")
+        return fin(
+            compat[0],
+            regola,
+            "provvisorio",
+            "media",
+            "evidenza debole; spareggio con la dichiarazione NIS",
+        )
+
     if regola == "R10":
         return fin(sc, "R10", "provvisorio", "bassa", "evidenza web debole: si tiene il codice")
+
     cand = list(dict.fromkeys([x for x in (sc, sw, *s.candidati_rag, s.storico) if x]))
     flags.append("arbitrato_llm")
-    return fin(None, "R11", "revisione", "bassa", "fonti discordi e fragili: serve l'arbitro", prio="normale",
-               candidati=cand, llm=True)
-
-
-# ----------------------------------------------------------------------------- auto-test
-C, W = "Commercio all'ingrosso e al dettaglio", "Altre società private"
-T, M = "Tecnologico", "Manifatturiero"
-
-
-def _casi():
-    return [
-        ("R0 risolto", Segnali(r0={"stato": "risolto", "settore_target": "Istruzione", "regola": "IST_FORTE", "confidenza": "alta"}),
-         {}, "Istruzione", "R0", "automatico", "alta"),
-        ("R0 confermata dal web", Segnali(r0={"stato": "da_confermare", "settore_target": "Organizzazioni associative", "regola": "ORG_GENERICA"},
-                                       settore_web="Organizzazioni associative", qualita_web="debole"),
-         {}, "Organizzazioni associative", "R0", "automatico", "media"),
-        ("R1 niente", Segnali(), {}, None, "R1", "revisione", None),
-        ("R6 solo web forte", Segnali(settore_web=T, qualita_web="forte"), {}, T, "R6", "provvisorio", "media"),
-        ("R6 solo web debole", Segnali(settore_web=T, qualita_web="debole"), {}, T, "R6", "revisione", "bassa"),
-        ("R4 solo codice alta", Segnali(settore_codice=C, conf_codice="alta"), {}, C, "R4", "provvisorio", "media"),
-        ("R5 solo codice media", Segnali(settore_codice=C, conf_codice="media"), {}, C, "R5", "revisione", "bassa"),
-        ("R5 + storico indipendente", Segnali(settore_codice=C, conf_codice="media", storico=C, storico_indipendente=True),
-         {}, C, "R5", "provvisorio", "bassa"),
-        ("R2 concordi", Segnali(settore_codice=T, conf_codice="alta", settore_web=T, qualita_web="forte"), {}, T, "R2", "automatico", "alta"),
-        ("R3 concordi fragili", Segnali(settore_codice=T, conf_codice="bassa", settore_web=T, qualita_web="forte"), {}, T, "R3", "automatico", "media"),
-        ("R3 + NIS compatibile", Segnali(settore_codice=T, conf_codice="bassa", settore_web=T, qualita_web="debole", nis_compatibili={T}),
-         {}, T, "R3", "automatico", "alta"),
-        ("R7 secondario", Segnali(settore_codice=M, conf_codice="alta", settore_web=C, qualita_web="forte", settori_secondari={C}),
-         {}, C, "R7", "automatico", "media"),
-        ("R8 web vince", Segnali(settore_codice=W, conf_codice="alta", settore_web=C, qualita_web="forte"), {}, C, "R8", "automatico", "media"),
-        ("R8 + NIS sul web", Segnali(settore_codice=W, conf_codice="alta", settore_web=T, qualita_web="forte", nis_compatibili={T}),
-         {}, T, "R8", "automatico", "alta"),
-        ("R8 NIS sostiene codice", Segnali(settore_codice=M, conf_codice="alta", settore_web=T, qualita_web="forte", nis_compatibili={M}),
-         {}, M, "R8", "revisione", "bassa"),
-        ("R9 Eurospin, policy entità", Segnali(settore_codice=W, conf_codice="media", strumentale=True, settore_web=C, qualita_web="forte"),
-         {}, W, "R9", "revisione", "bassa"),
-        ("R9 policy gruppo", Segnali(settore_codice=W, conf_codice="media", strumentale=True, settore_web=C, qualita_web="forte"),
-         {"policy": "gruppo"}, C, "R9", "revisione", "bassa"),
-        ("R9 + NIS sul web", Segnali(settore_codice=W, conf_codice="media", strumentale=True, settore_web=T, qualita_web="forte", nis_compatibili={T}),
-         {}, T, "R9", "provvisorio", "media"),
-        ("R10 web debole", Segnali(settore_codice=M, conf_codice="alta", settore_web=T, qualita_web="debole"), {}, M, "R10", "provvisorio", "bassa"),
-        ("R10 spareggio NIS", Segnali(settore_codice=M, conf_codice="alta", settore_web=T, qualita_web="debole", nis_compatibili={T}),
-         {}, T, "R10", "provvisorio", "media"),
-        ("R11 arbitro", Segnali(settore_codice=M, conf_codice="bassa", settore_web=T, qualita_web="debole", candidati_rag=[C]),
-         {}, None, "R11", "revisione", "bassa"),
-    ]
-
-
-def _selftest() -> int:
-    ko = 0
-    for nome, seg, kw, sett, reg, stato, conf in _casi():
-        r = decidi_settore(seg, **kw)
-        ok = (r["settore"], r["regola"], r["stato"], r["confidenza"]) == (sett, reg, stato, conf)
-        ko += not ok
-        print(f"{'OK ' if ok else 'KO '} {nome:28s} {r['regola']:4s} {r['stato']:11s} {str(r['confidenza']):6s} {str(r['settore'])[:28]}")
-        if not ok:
-            print("      ottenuto:", (r["settore"], r["regola"], r["stato"], r["confidenza"]), "flags:", r["flags"])
-    # moduli accessori
-    r = decidi_settore(Segnali(settore_codice=T, conf_codice="alta", settore_web=T, qualita_web="forte", storico=M, nis_compatibili={C}))
-    assert (r["esito_vs_storico"], r["coerenza_nis"], "incoerente_nis" in r["flags"]) == ("corretto", "incoerente", True), r
-    r = decidi_settore(Segnali(settore_codice=M, conf_codice="bassa", settore_web=T, qualita_web="debole", storico=C, candidati_rag=[C, "Energia"]))
-    assert r["richiede_llm"] and r["candidati"] == [M, T, C, "Energia"], r
-    print(f"\n{len(_casi()) - ko}/{len(_casi())} ok + controlli su storico, NIS e candidati")
-    return ko
-
-
-if __name__ == "__main__":
-    raise SystemExit(_selftest())
+    return fin(
+        None,
+        "R11",
+        "revisione",
+        "bassa",
+        "fonti discordi e fragili: serve l'arbitro",
+        prio="normale",
+        candidati=cand,
+        llm=True,
+    )

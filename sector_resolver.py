@@ -308,56 +308,22 @@ def summarize_activity_slm(
     url: str = OLLAMA_URL,
     timeout: int = 60,
 ) -> str:
-  """Distilla dal testo web una descrizione tecnica oggettiva (1-2 frasi)
-
-  nello stile delle declaratorie ATECO, pronta per l'embedding RAG.
-  """
-  if not evidence_text or not evidence_text.strip():
-    return ""
-
-  prompt = (
-      #f"Azienda: {company_name}\n"
-      f'Testo estratto dal web:\n"""{evidence_text[:3000]}"""\n\n'
-      "Scrivi SOLO una descrizione tecnica e oggettiva di massimo 1 frase che"
-      " indichi l'attività economica principale o i"
-      " servizi erogati da questa azienda.\n"
-      "REGOLE:"
-      "- Mantieni sempre la natura giuridica o settoriale dell'attività se presente (es. assicurativa, bancaria, sanitaria, di trasporto, manifatturiera)"
-      "- NON nominare mai l'azienda, la ragione sociale o i clienti/destinatari.\n"
-      "- Inizia direttamente con l'attività in forma nominale o all'infinito"
-      " (es. 'Progettazione e fornitura di...', 'Fabbricazione di...',"
-      " 'Erogazione di servizi di...').\n"
-      "- Usa un linguaggio tecnico e oggettivo come una voce Istat ATECO.\n"
-      "- Rispondi solo con la declaratoria."
-  )
-
-  try:
-    r = requests.post(
-        url,
+    """Distilla dal testo web una descrizione tecnica oggettiva (1-2 frasi)
+    nello stile delle declaratorie ATECO, pronta per l'embedding RAG.
+    """
+    if not evidence_text or not evidence_text.strip():
+        return ""
+    from real_activity import summarize_activity_slm as _summarize_slm, LLM_PROVIDER
+    summary_slm = _summarize_slm(
+        company_name=company_name,
+        evidence_text=evidence_text,
+        provider=LLM_PROVIDER,
         timeout=timeout,
-        json={
-            "model": model,
-            "stream": False,
-            "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 180, "repeat_penalty": 1.15},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Sei un analista camerale. Sintetizza l'attività"
-                        " economica reale di un'impresa in italiano formale"
-                        " ed essenziale."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-        },
     )
-    r.raise_for_status()
-    sintesi = r.json()["message"]["content"].strip()
-    return re.sub(r"\s+", " ", sintesi)
-  except Exception:
-    # Fallback sicuro se Ollama non risponde
-    return ""
+    print("summary slm:", summary_slm)
+    return summary_slm
+
+  
 
 # ----------------------------------------------------------------------- LLM locale
 def ask_llm(site_text: str, declared: dict | None, scraped: list[dict], sectors: list[str],
@@ -560,18 +526,18 @@ def resolve_sector(
     return _finish(res)
 
 # ------------------------------------------------------------------------- demo
-filepath = "temp/ottobre_indef_scraped.csv"
-file_ateco = "temp/ateco_settori_corretto_bonificato.xlsx"
-file_ateco_sintesi = "temp/Aggiornamento-2026-Tavola-raccordo-bidirezionale-ATECO-2025-ATECO-2022-italiano.xlsx"
-out_csv = "temp/risultati.csv"
-out_jsonl = "temp/risultati.jsonl"
+filepath = "data/soggetti_dicembre.csv"
+file_ateco = "data/ateco_settori_corretto.xlsx"
+file_ateco_sintesi = "data/Aggiornamento-2026-Tavola-raccordo-bidirezionale-ATECO-2025-ATECO-2022-italiano.xlsx"
+out_csv = "data/risultati.csv"
+out_jsonl = "data/risultati.jsonl"
 
 # ============================================================================ PIPELINE INTEGRATA
 # Collega i TUOI componenti (CsvDB, cerca_ateco_serper, get_web_evidence, AtecoRagRetriever, mapper)
 # al motore a regole R0-R11:  r0_denominazione -> costruisci_segnali -> decisione_settore -> pipeline_finale.
 # Richiede nella stessa cartella: r0_denominazione.py, rag_evidence.py, costruisci_segnali.py,
 # decisione_settore.py, pipeline_finale.py (e real_activity.py solo se USA_SINTESI_SLM = False).
-USA_SINTESI_SLM = True        # True: usa la TUA summarize_activity_slm (declaratoria per il RAG); False: real_activity.summarize_activity
+USA_SINTESI_SLM = False        # True: usa la TUA summarize_activity_slm (declaratoria per il RAG); False: real_activity.summarize_activity
 OUT_DIR = "temp/pipeline"
 
 
@@ -662,11 +628,191 @@ def carica_dataset(db: CsvDB) -> pd.DataFrame:
         recs.append(r)
     return pd.DataFrame(recs)
 
+def nis_mapper(mapper) -> dict[str, set[str]]:
+    ammessi = set(mapper.sectors)
+    ammessi_lower = {s.lower(): s for s in ammessi}
+
+    nis_map: dict[str, set[str]] = {s: {s} for s in ammessi}
+
+    raw_updates: dict[str, set[str]] = {
+        # =====================================================================
+        # ALLEGATO I: Settori ad alta criticità
+        # =====================================================================
+        "Energia": {
+            "Energia",
+            "Infrastrutture per la produzione e trasmissione di Energia",
+        },
+        "Trasporti": {
+            "Trasporti",
+            "Infrastrutture di Trasporto",
+        },
+        "Bancario": {
+            "Servizi finanziari",
+            "Settore Bancario",
+        },
+        "Infrastrutture dei mercati finanziari": {
+            "Servizi finanziari",
+            "Settore Bancario",
+        },
+        "Sanità": {
+            "Sanità",
+            "Sanitario",
+            "Strutture Sanitarie",
+        },
+        "Sanitario": {
+            "Sanità",
+            "Sanitario",
+            "Strutture Sanitarie",
+            "Farmaceutico",
+        },
+        "Acqua potabile": {
+            "Fornitura di acqua potabile",
+            "Infrastrutture di fornitura e distribuzione di Acqua potabile",
+        },
+        "Acque reflue": {
+            "Società di servizi pubblici",
+        },
+        "Infrastrutture digitali": {
+            "Tecnologico",
+            "Telecomunicazioni",
+        },
+        "Gestione dei servizi TIC": {
+            "Tecnologico",
+        },
+        "Gestione dei servizi TIC (B2B)": {
+            "Tecnologico",
+        },
+        "Gestione dei servizi TIC (business-to-business)": {
+            "Tecnologico",
+        },
+        "Spazio": {
+            "Tecnologico",
+            "Aerospazio",
+            "Aerospazio e difesa",
+        },
+
+        # =====================================================================
+        # ALLEGATO II: Altri settori critici
+        # =====================================================================
+        "Servizi postali e di corriere": {
+            "Trasporti",
+            "Servizi postali e di corriere",
+        },
+        "Gestione dei rifiuti": {
+            "Società di servizi pubblici",
+        },
+        "Fabbricazione, produzione e distribuzione di sostanze chimiche": {
+            "Manifatturiero",
+            "Industria chimica",
+        },
+        "Produzione, trasformazione e distribuzione di alimenti": {
+            "Manifatturiero",
+            "Commercio all'ingrosso e al dettaglio",
+            "Altre società private",
+        },
+        "Settore alimentari": {
+            "Manifatturiero",
+            "Commercio all'ingrosso e al dettaglio",
+            "Altre società private",
+        },
+        "Fabbricazione": {
+            "Manifatturiero",
+        },
+        "Fornitori di servizi digitali": {
+            "Tecnologico",
+        },
+        "Ricerca": {
+            "Istruzione",
+            "Istruzione e ricerca",
+            "Università e ricerca",
+            "Tecnologico",
+            "Altre società private",
+        },
+
+        # =====================================================================
+        # ALLEGATO III: Amministrazioni centrali, regionali, locali e di altro tipo
+        # =====================================================================
+        "Amministrazioni centrali": {
+            "Pubblica amministrazione centrale",
+            "Pubblica Amministrazione",
+        },
+        "Amministrazioni regionali": {
+            "Pubblica amministrazione locale",
+            "Pubblica Amministrazione",
+        },
+        "Amministrazioni locali": {
+            "Pubblica amministrazione locale",
+            "Pubblica Amministrazione",
+        },
+        "Altri soggetti pubblici": {
+            "Pubblica amministrazione centrale",
+            "Pubblica amministrazione locale",
+            "Pubblica Amministrazione",
+        },
+        "Amministrazioni centrali, regionali, locali e di altro tipo (allegato III)": {
+            "Pubblica amministrazione centrale",
+            "Pubblica amministrazione locale",
+            "Pubblica Amministrazione",
+            "Istruzione",
+            "Istruzione e ricerca",
+            "Università e ricerca",
+        },
+
+        # =====================================================================
+        # ALLEGATO IV: Ulteriori tipologie di soggetti
+        # =====================================================================
+        "Ulteriori tipologie di soggetto": {
+            "Trasporti",
+            "Istruzione",
+            "Istruzione e ricerca",
+            "Altre società private",
+            "Società di servizi pubblici",
+            "Pubblica Amministrazione",
+            "Intrattenimento",
+        },
+        "Ulteriori tipologie di soggetti": {
+            "Trasporti",
+            "Istruzione",
+            "Istruzione e ricerca",
+            "Altre società private",
+            "Società di servizi pubblici",
+            "Pubblica Amministrazione",
+            "Intrattenimento",
+        },
+        "Trasporto pubblico locale": {
+            "Trasporti",
+        },
+        "Istituti di istruzione": {
+            "Istruzione",
+            "Istruzione e ricerca",
+            "Università e ricerca",
+        },
+        "Attività di interesse culturale": {
+            "Altre società private",
+            "Pubblica Amministrazione",
+            "Intrattenimento",
+        },
+        "Società in house": {
+            "Società di servizi pubblici",
+            "Pubblica Amministrazione",
+            "Trasporti",
+            "Tecnologico",
+        },
+    }
+
+    for chiave, candidati in raw_updates.items():
+        # Riallinea al casing esatto presente in mapper.sectors e filtra solo quelli validi
+        filtrati = {ammessi_lower[c.lower()] for c in candidati if c.lower() in ammessi_lower}
+        nis_map[chiave] = filtrati if filtrati else candidati
+
+    return nis_map
+
+
 
 def main(argv=None) -> int:
     import argparse
     from costruisci_segnali import Contesto
-    from pipeline_finale import esegui
+    from pipeline_finale import esegui_pipeline
     from r0_ipa import IpaIndex, r0_con_ipa
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, help="solo i primi N record da fare (prova)")
@@ -677,47 +823,43 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=OUT_DIR)
     ap.add_argument("--no-web", action="store_true")
     a = ap.parse_args(argv)
-    print(filepath)
-    df_test=pd.read_csv(filepath)
-    print(df_test.columns)
+
+    df0=pd.read_csv("data/soggetti_dicembre.csv",sep=";")
+    print(df0.shape,df0.iloc[0])
+    print("Loading dataset from ",filepath)
+    db = CsvDB(filepath)
     df = carica_dataset(CsvDB(filepath))
+    print("Dataset len:",len(df))
 
-
-    sub = df[df["guid"].isin(["fa003051-9072-41e7-a2bf-8449964c5c85", "fae4b437-9acd-4db3-bc38-03ff25361ea6"])]
-    print("=== COLONNE E VALORI DA CSVDB ===")
-    print(sub[["guid", "denominazione", "codice_fiscale"] if "codice_fiscale" in df.columns else df.columns])
-
-    # 2. Verifica che IpaIndex abbia caricato i CF e trovi i record
-    ipa = IpaIndex.from_xlsx("temp/enti.xlsx")
-    print("\n=== INDICE IPA ===")
-    print("CF caricati:", len(ipa.by_cf))
-    for rec in sub.to_dict("records"):
-        print(rec["denominazione"], "-> lookup:", ipa.lookup(rec))
-        print("   esito r0_con_ipa:", r0_con_ipa(rec, ipa))
-    if a.ultimi:
-        df = df.tail(a.ultimi)
-    print(f"Totale record: {len(df)}")
 
     mapper = Ateco25SectorMapper(file_ateco, file_ateco_sintesi)
+
+    # Filtra automaticamente solo i settori effettivamente esistenti nel tuo mapper
+
+    nis_map =nis_mapper(mapper)
+
+    print("RAG Retrier:",CHROMA_DIR,COLLECTION_NAME,EMBED_MODEL_NAME)
     rag = AtecoRagRetriever(chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME, model_name=EMBED_MODEL_NAME)
     print("Chroma count:", rag.collection.count())
 
     campi = Contesto(mapper=None).campi
-    campi["storico"] = next((c for c in ("settore_originario", "settore_holistic", "settore") if c in df.columns),
-                            campi["storico"])
+    campi["storico"] = next((c for c in ("settore_originario", "settore_holistic", "settore") if c in df.columns))
+    campi['ateco']="atecos"
     import functools
     from r0_ipa import IpaIndex, r0_con_ipa
 
     # Dentro main():
-    ipa = IpaIndex.from_xlsx("temp/enti.xlsx")
+    print("Loading ipa dataset...")
+    ipa = IpaIndex.from_xlsx("data/enti.xlsx")
     r0_fn = functools.partial(r0_con_ipa, ipa=ipa)
     ctx = Contesto(mapper=MapperAdapter(mapper), collection=ChromaAdapter(rag.collection, EMBED_MODEL_NAME),
-                   serper_key=SERPER_API_KEY, r0_fn=r0_fn, model=MODEL_LOCAL, ateco_web_fn=ateco_web_serper,
+                   serper_key=SERPER_API_KEY, r0_fn=r0_fn, model=MODEL_LOCAL, ateco_web_fn=None,nis_map=nis_map,
+                   storico_indipendente=True,usa_adk_researcher=True,
                    riassumi_fn=riassumi_slm if USA_SINTESI_SLM else None, usa_web=not a.no_web, campi=campi)
     gold = None
     if a.gold:
         gold = pd.read_excel(a.gold, dtype=str) if a.gold.endswith("xlsx") else pd.read_csv(a.gold, sep=None, engine="python", dtype=str)
-    esegui(df, ctx, a.out, a.policy, id_col="guid", limit=a.limit, ricomincia=a.ricomincia, gold=gold)
+    esegui_pipeline(df, ctx, a.out, a.policy, id_col="guid", limit=a.limit, ricomincia=a.ricomincia, gold=gold)
     return 0
 
 

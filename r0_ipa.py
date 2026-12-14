@@ -151,7 +151,7 @@ class IpaIndex:
         df = pd.read_excel(path, dtype=str) if path.lower().endswith("xlsx") else pd.read_csv(path, sep=None, engine="python", dtype=str)
         return cls.from_df(df)
 
-    def lookup(self, record: Mapping[str, Any], chiavi=("partita_iva", "codice_fiscale")) -> dict | None:
+    def lookup(self, record: Mapping[str, Any], chiavi=( "codice_fiscale","partita_iva",)) -> dict | None:
         for c in chiavi:
             k = _cf(record.get(c))
             if k and k in self.by_cf:
@@ -247,7 +247,7 @@ def _selftest(xlsx: str | None = None) -> int:
     df.loc[10, "Ente_in_liquidazione"] = "S"
 
     ipa = IpaIndex.from_df(df)
-    ipa = IpaIndex.from_xlsx("temp/enti.xlsx")
+    ipa = IpaIndex.from_xlsx("data/enti.xlsx")
     ko = 0
 
     def t(nome, cf, atteso_stato, atteso_sett, flag=None, **extra):

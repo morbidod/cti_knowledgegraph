@@ -1,464 +1,777 @@
-#!/usr/bin/env python3
-"""
-costruisci_segnali.py — dal record grezzo ai `Segnali` per decisione_settore.decidi_settore.
-
-    from costruisci_segnali import Contesto, classifica_record, classifica_dataframe
-
-    ctx = Contesto(mapper=mp, collection=collection, serper_key=..., ateco_web_fn=tua_funzione_ateco_web,
-                   nis_map={"Energia": {"Energia"}, "Settore alimentare": {"Manifatturiero", "Commercio all'ingrosso e al dettaglio"}})
-    r = classifica_record(record, ctx)                 # dict: settore, regola, stato, confidenza, flags, traccia...
-    df_out = classifica_dataframe(df, ctx)             # una riga per record; un errore non ferma il batch
-
-Ordine delle operazioni (le più costose per ultime):
-  1. R0 sulla denominazione. Se risolve, il web NON viene interrogato (short_circuit_r0).
-  2. Codici: ATECO in input (notazione 2022) e ATECO dal web (2025, via ateco_web_fn), ciascuno -> settore.
-  3. Web: evidenza (Serper + sito), riassunto dell'attività con l'LLM locale, RAG -> settore_web.
-  4. Qualità dell'evidenza web: forte / debole / assente (identità, evidenza sufficiente, omonimia,
-     margine del RAG, etichetta generica).
-  5. Scelta del codice di riferimento C*: se i due codici discordano, vince quello che concorda col web.
-  6. NIS (via tabella di corrispondenza, facoltativa) e storico.
-
-Qualità del web
-  assente  nessun testo utile, l'LLM non trova cosa fa l'azienda, o il RAG non trova nulla
-  forte    identità >= `identita_minima`, nessuna omonimia, margine RAG >= min_margin, settore non generico
-  debole   tutti gli altri casi (il motivo è nei flag)
-Identità: "piva" = la P.IVA compare nel sito (home + pagine privacy/contatti/chi siamo, footer compreso);
-          "nome" = tutti i termini della denominazione compaiono nella scheda Google o all'inizio del sito.
-
-`ateco_web_fn(record)` deve restituire: una lista di codici (il primo è il primario), oppure
-{"primario": "...", "secondari": [...]}, oppure None.
-"""
 from __future__ import annotations
 
 import ast
+from collections import defaultdict
+from dataclasses import dataclass
+import inspect
 import json
+import math
 import re
-from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
-from urllib.parse import urljoin, urlparse
-
-import requests
-
-from decisione_settore import Segnali, decidi_settore
-from r0_denominazione import FORMA_SOCIETARIA, norm, r0_classifica
-
-UA = "Mozilla/5.0 (compatible; segnali/1.0)"
-LEGAL_HINTS = ("privacy", "cookie", "note-legali", "note_legali", "legal", "contatti", "contact",
-               "chi-siamo", "about", "imprint", "termini", "dove-siamo", "azienda")
-RANK_CONF = {None: 0, "bassa": 1, "media": 2, "alta": 3}
-RANK_IDENT = {"nessuna": 0, "nome": 1, "piva": 2}
+from typing import Any, Callable
 
 
-# ----------------------------------------------------------------------------- contesto
-@dataclass
+# ==============================================================================
+# 1. STRUTTURE DATI E CONFIGURAZIONE
+# ==============================================================================
+
+CAMPI_DEFAULT: dict[str, str] = {
+    "id": "id",
+    "denominazione": "denominazione",
+    "partita_iva": "partita_iva",
+    "codice_fiscale": "codice_fiscale",
+    "comune": "comune",
+    "sito": "sito_web",
+    "ateco": "atecos",
+    "nis": "settori_nis_autodichiarati",  # <--- Nome esatto nel DataFrame
+    "storico": "settore_originario",
+}
+
+
+@dataclass(init=False)
 class Contesto:
-    mapper: Any                                   # Ateco25SectorMapper (servono .lookup e .sector_of)
-    collection: Any = None                        # collezione ChromaDB del RAG
-    serper_key: str | None = None
-    r0_fn: Callable[[Mapping], dict] | None = None
-    ateco_web_fn: Callable[[Mapping], Any] | None = None
-    web_fn: Callable[..., dict] | None = None     # (nome, comune, website) -> dict di web_evidence
-    riassumi_fn: Callable[[str, str], dict] | None = None   # (nome, evidenza) -> dict dell'LLM
-    nis_map: dict[str, set[str]] | None = None
-    model: str = "qwen2.5:3b"
-    min_margin: float = 0.15
-    min_sim: float = 0.30
-    identita_minima: str = "nome"                 # "piva" | "nome" | "nessuna"
-    catch_all: frozenset = frozenset({"Altre società private"})
-    cache_dir: str | None = ".cache_serper"
-    leggi_sito: bool = True
-    usa_web: bool = True
-    short_circuit_r0: bool = True
-    storico_indipendente: bool = False
-    campi: dict = field(default_factory=lambda: {
-        "denominazione": "denominazione", "partita_iva": "partita_iva", "codice_fiscale": "codice_fiscale",
-        "ateco_input": "codice_ateco", "comune": "comune", "sito": "sito",
-        "nis": "settori_nis_autodichiarati", "storico": "settore_originario"})
+    mapper: Any
+    collection: Any
+    r0_fn: Callable[..., Any] | None
+    ateco_web_fn: Callable[..., list[str]] | None
+    riassumi_fn: Callable[..., dict] | None
+
+    usa_web: bool
+    usa_adk_researcher: bool
+    usa_gemini_search: bool
+    gemini_model: str
+
+    storico_indipendente: bool
+    min_sim: float
+    soglia_margine_rag: float
+    nis_map: dict[str, set[str]]
+    campi: dict[str, str]
+
+    def __init__(
+        self,
+        mapper: Any,
+        collection: Any = None,
+        r0_fn: Callable[..., Any] | None = None,
+        ateco_web_fn: Callable[..., list[str]] | None = None,
+        riassumi_fn: Callable[..., dict] | None = None,
+        usa_web: bool = False,
+        usa_adk_researcher: bool = True,
+        usa_gemini_search: bool = False,
+        gemini_model: str = "gemini-2.5-flash",
+        storico_indipendente: bool = True,
+        min_sim: float = 0.45,
+        soglia_margine_rag: float = 0.12,
+        nis_map: dict[str, set[str]] | None = None,
+        campi: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.mapper = mapper
+        self.collection = collection
+        self.r0_fn = r0_fn
+        self.ateco_web_fn = ateco_web_fn
+        self.riassumi_fn = riassumi_fn
+
+        self.usa_web = usa_web
+        self.usa_adk_researcher = usa_adk_researcher
+        self.usa_gemini_search = usa_gemini_search
+        self.gemini_model = kwargs.get("model") or gemini_model
+
+        self.storico_indipendente = storico_indipendente
+        self.min_sim = min_sim
+        self.soglia_margine_rag = soglia_margine_rag
+        self.nis_map = dict(nis_map) if nis_map else {}
+        self.campi = dict(campi) if campi else dict(CAMPI_DEFAULT)
 
 
-# ----------------------------------------------------------------------------- utilità
-def digits(x) -> str:
-    return re.sub(r"\D", "", str(x or ""))
+# ==============================================================================
+# 2. HELPER DI NORMALIZZAZIONE, PARSING E ADAPTER
+# ==============================================================================
 
-
-def _vuoto(v) -> bool:
-    return v is None or (isinstance(v, float) and v != v) or str(v).strip().lower() in ("", "nan", "none", "n/d", "nd")
-
-
-def _txt(v) -> str | None:
-    return None if _vuoto(v) else str(v).strip()
-
-
-def _codice_valido(v) -> str | None:
-    s = _txt(v)
-    return s if s and 2 <= len(digits(s)) <= 6 and re.match(r"^\d", s) else None
-
-
-def parse_nis(val) -> list[str]:
-    """Etichette NIS da lista, stringa serializzata ('[...]') o testo separato da ; o |."""
-    if _vuoto(val):
-        return []
-    if isinstance(val, str):
-        try:
-            val = ast.literal_eval(val.strip())
-        except Exception:
-            val = re.split(r"[;|]", val)
-    if isinstance(val, (set, tuple)):
-        val = list(val)
-    if not isinstance(val, list):
-        val = [val]
-    out = []
-    for x in val:
-        if isinstance(x, dict):
-            x = x.get("settore") or x.get("sector") or x.get("name") or x.get("label")
-        if not _vuoto(x):
-            out.append(str(x).strip())
-    return out
-
-
-# ----------------------------------------------------------------------------- codici
-def _match(mapper, code: str, v2022: bool) -> dict:
-    k = digits(code)
-    if v2022 and k in mapper.sector_of:               # codice 2022: il tuo mapping è nativo su 2022
-        return {"codice": code, "settore": mapper.sector_of[k], "conf": "alta", "metodo": "esatto_2022", "nota": ""}
-    m = mapper.lookup(code)
-    return {"codice": code, "settore": m.sector, "conf": None if m.confidence == "nessuna" else m.confidence,
-            "metodo": m.method, "nota": m.note}
-
-
-def _codici_web(val) -> tuple[str | None, list[str]]:
+def _txt(val: Any) -> str:
     if val is None:
-        return None, []
-    if isinstance(val, dict):
-        prim, sec = val.get("primario"), val.get("secondari") or []
-    else:
-        lst = [val] if isinstance(val, str) else list(val)
-        prim, sec = (lst[0] if lst else None), lst[1:]
-    return _codice_valido(prim), [c for c in (_codice_valido(x) for x in sec) if c]
+        return ""
+    if isinstance(val, float) and math.isnan(val):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in ("nan", "none", "null", "n/d", "na") else s
 
 
-def _scegli_codice(m_in, m_web, sw, flags):
-    cand = [m for m in (m_web, m_in) if m and m["settore"]]
-    if not cand:
-        return None
-    if len(cand) == 1:
-        return cand[0]
-    a, b = cand                                       # a = web (2025), b = input (2022)
-    if a["settore"] == b["settore"]:
-        return a if RANK_CONF[a["conf"]] >= RANK_CONF[b["conf"]] else b
-    if sw in (a["settore"], b["settore"]):
-        flags.append("codici_discordanti_web_arbitra")
-        return a if a["settore"] == sw else b
-    flags.append("codici_discordanti")
-    return a
+def _vuoto(val: Any) -> bool:
+    """Restituisce True se il valore è None, NaN, stringa vuota o segnaposto nullo."""
+    return _txt(val) == ""
 
 
-# ----------------------------------------------------------------------------- identità
-def _compatta(html: str) -> str:
-    return re.sub(r"[\s.\-/]", "", re.sub(r"<[^>]+>", " ", html))
+def _norm_id_11(val: Any) -> str:
+    """Estrae le cifre di P.IVA/CF numerico e ripristina eventuali zeri iniziali fino a 11 cifre."""
+    if val is None:
+        return ""
+    s = _txt(val)
+    if s.endswith(".0"):
+        s = s[:-2]
+    d = re.sub(r"\D", "", s)
+    return d.zfill(11) if 8 <= len(d) <= 11 else ""
 
 
-def _contiene(compatto: str, ids: set[str]) -> bool:
-    return any(re.search(rf"(?<!\d){re.escape(i)}(?!\d)", compatto) for i in ids)
+def norm(s: str) -> str:
+    return re.sub(r"\s+", " ", _txt(s)).strip().lower()
 
 
-def sito_cita_identificativi(url: str, ids: set[str], timeout: int = 12, max_pages: int = 4) -> bool | None:
-    """True/False se la P.IVA compare nel sito (HTML grezzo, footer compreso); None se il sito non è leggibile."""
-    from bs4 import BeautifulSoup
-    try:
-        s = requests.Session()
-        s.headers["User-Agent"] = UA
-        r = s.get(url if url.startswith("http") else "https://" + url, timeout=timeout)
-        r.raise_for_status()
-    except requests.RequestException:
-        return None
-    if _contiene(_compatta(r.text), ids):
-        return True
-    host = urlparse(r.url).netloc
-    seen, links = {r.url}, []
-    for a in BeautifulSoup(r.text, "html.parser").find_all("a", href=True):
-        h = urljoin(r.url, a["href"]).split("#")[0]
-        if urlparse(h).netloc == host and h not in seen and h not in links and any(
-                k in (h + " " + a.get_text(" ", strip=True)).lower() for k in LEGAL_HINTS):
-            links.append(h)
-    for h in links[: max_pages - 1]:
+def _split_multi(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple, set)):
+        out = []
+        for x in val:
+            t = _txt(x)
+            if t:
+                out.append(t)
+        return out
+    s = _txt(val)
+    if not s:
+        return []
+    if s.startswith("[") and s.endswith("]"):
         try:
-            p = s.get(h, timeout=timeout)
-            if p.ok and _contiene(_compatta(p.text), ids):
-                return True
-        except requests.RequestException:
+            arr = json.loads(s)
+            if isinstance(arr, list):
+                return [_txt(x) for x in arr if _txt(x)]
+        except Exception:
+            try:
+                arr = ast.literal_eval(s)
+                if isinstance(arr, (list, tuple)):
+                    return [_txt(x) for x in arr if _txt(x)]
+            except Exception:
+                pass
+    parti = re.split(r"\s*[;|\n]\s*", s)
+    return [p.strip() for p in parti if p.strip()]
+
+
+def _pulisci_codice_ateco(raw: str) -> str:
+    s = _txt(raw)
+    if not s:
+        return ""
+    m = re.match(r"^(\d{2}(?:\.\d{1,2}(?:\.\d{1,2})?)?)\b", s)
+    if m:
+        return m.group(1)
+    d = re.sub(r"\D", "", s)
+    if len(d) == 2:
+        return d
+    if len(d) == 3:
+        return f"{d[:2]}.{d[2]}"
+    if len(d) == 4:
+        return f"{d[:2]}.{d[2:4]}"
+    if len(d) == 5:
+        return f"{d[:2]}.{d[2:4]}.{d[4]}"
+    if len(d) >= 6:
+        return f"{d[:2]}.{d[2:4]}.{d[4:6]}"
+    return ""
+
+def _ripara_mojibake(s: str) -> str:
+    """Corregge eventuali stringhe UTF-8 lette come Latin-1 (es. 'AttivitÃ\\xa0' -> 'Attività')."""
+    if not s:
+        return ""
+    try:
+        if "Ã" in s or "â" in s:
+            return s.encode("latin1").decode("utf-8")
+    except Exception:
+        pass
+    return s
+
+
+def _risolvi_ateco_da_descrizione(
+    cod: str,
+    desc: str,
+    collection: Any,
+    mapper: Any = None,
+    min_sim_desc: float = 0.55,
+) -> dict | None:
+    """
+    Mappa un elemento (codice, descrizione) di 'atecos' interrogando ChromaDB 2022
+    tramite la descrizione, vincolando i candidati alla stessa divisione ATECO (prime 2 cifre)
+    per evitare falsi amici semantici (es. 62.10 'programmazione' -> 60.10 'programmazione TV').
+    """
+    desc_pulita = _ripara_mojibake(_txt(desc))
+    div_2 = re.sub(r"\D", "", cod)[:2]
+
+    if collection is not None and len(desc_pulita) >= 8:
+        rag_desc = rag_evidence(
+            collection=collection,
+            queries=[desc_pulita],
+            top_k=15,
+            min_sim=min_sim_desc,
+            mapper=mapper,
+        )
+        codes_all = rag_desc.get("codes") or []
+
+        # Filtra i match 2022 che appartengono alla stessa divisione (prime 2 cifre) del codice DB
+        codes_stessa_div = [
+            c for c in codes_all
+            if re.sub(r"\D", "", str(c.get("codice_ateco", ""))).startswith(div_2)
+        ] if div_2 else codes_all
+
+        candidati_validi = codes_stessa_div if codes_stessa_div else codes_all
+
+        if candidati_validi:
+            best = candidati_validi[0]
+            top_sett = best.get("settore")
+            top_sim = float(best.get("similarita") or 0.0)
+
+            # Calcola il margine rispetto al primo settore diverso nei candidati validi
+            second_sim = next(
+                (float(c["similarita"]) for c in candidati_validi[1:] if c.get("settore") and c.get("settore") != top_sett),
+                0.0,
+            )
+            margine = round(top_sim - second_sim, 4) if second_sim > 0 else 1.0
+
+            if top_sett and top_sim >= min_sim_desc:
+                conf = "alta" if (top_sim >= 0.68 and margine >= 0.08) else "media"
+                return {
+                    "codice": cod,
+                    "settore": top_sett,
+                    "conf": conf,
+                    "metodo": "rag_descrizione_ateco",
+                    "nota": f"sim={top_sim:.3f}, margin={margine:.3f}, match_2022={best['codice_ateco']}",
+                }
+
+    # Fallback sul mapper classico se la descrizione è assente o sotto soglia
+    return _invoca_mapper(mapper, cod)
+
+def _estrai_coppie_ateco(record: dict, c: dict[str, str]) -> list[tuple[str, str]]:
+    """
+    Estrae tutte le coppie (codice_ateco, descrizione) dalla colonna 'atecos'
+    formattata come [{'code': '71.12.20', 'description': '...'}, ...].
+    """
+    raw = record.get(c["ateco"])
+    if raw is None:
+        return []
+
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.lower() in ("nan", "none", "null", "[]"):
+            return []
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                raw = json.loads(s)
+            except Exception:
+                try:
+                    raw = ast.literal_eval(s)
+                except Exception:
+                    raw = [s]
+        else:
+            raw = _split_multi(s)
+
+    if not isinstance(raw, (list, tuple)):
+        return []
+
+    coppie: list[tuple[str, str]] = []
+    visti: set[str] = set()
+
+    for item in raw:
+        if isinstance(item, dict):
+            cod_raw = item.get("code") or item.get("codice") or item.get("codice_ateco") or ""
+            desc_raw = item.get("description") or item.get("descrizione") or ""
+            cod = _pulisci_codice_ateco(str(cod_raw))
+            desc = _txt(desc_raw)
+        else:
+            s_item = _txt(item)
+            cod = _pulisci_codice_ateco(s_item)
+            desc = re.sub(r"^\d{2}(?:\.\d{1,2}(?:\.\d{1,2})?)?\s*[-–:|]?\s*", "", s_item).strip()
+
+        if not cod or cod in visti:
             continue
-    return False
+        visti.add(cod)
+        coppie.append((cod, desc))
+
+    return coppie
 
 
-def _nome_core(nome: str) -> list[str]:
-    n = re.sub(r"[^a-z0-9 ]", " ", FORMA_SOCIETARIA.sub(" ", norm(nome)))
-    stop = {"del", "della", "dei", "degli", "delle", "and", "the", "srl", "spa"}
-    return [t for t in n.split() if len(t) > 2 and t not in stop]
+def _invoca_mapper(mapper: Any, cod: str) -> dict | None:
+    """Chiama MapperAdapter.lookup(cod) e converte l'oggetto _Match in dict standard."""
+    if mapper is None:
+        return None
 
+    res = None
+    if hasattr(mapper, "lookup") and callable(mapper.lookup):
+        res = mapper.lookup(cod)
+    else:
+        for nome_metodo in ("map_code", "map", "risolvi", "classify", "resolve"):
+            fn = getattr(mapper, nome_metodo, None)
+            if callable(fn):
+                res = fn(cod)
+                break
+        if res is None and callable(mapper):
+            res = mapper(cod)
 
-def verifica_identita(nome: str, ids: set[str], web: dict, site_url: str | None, leggi_sito: bool) -> dict:
-    out = {"livello": None, "piva_sul_sito": None}
-    if site_url and ids and leggi_sito:
-        out["piva_sul_sito"] = sito_cita_identificativi(site_url, ids)
-        if out["piva_sul_sito"]:
-            out["livello"] = "piva"
+    if res is None:
+        return None
+
+    if isinstance(res, dict):
+        out = dict(res)
+        out.setdefault("codice", cod)
+        return out
+
+    if isinstance(res, tuple) and res:
+        if isinstance(res[0], dict):
+            out = dict(res[0])
+            out.setdefault("codice", cod)
             return out
-    toks = _nome_core(nome)
-    hay = norm(f"{(web.get('kg') or {}).get('title') or ''} {(web.get('site_text') or '')[:1500]}")
-    if toks and all(re.search(rf"\b{re.escape(t)}\b", hay) for t in toks):
-        out["livello"] = "nome"
-    return out
+        return {
+            "codice": cod,
+            "settore": res[0] if len(res) > 0 else None,
+            "conf": res[1] if len(res) > 1 else "alta",
+            "metodo": res[2] if len(res) > 2 else "esatto_2022",
+            "nota": res[3] if len(res) > 3 else "",
+        }
+
+    if isinstance(res, str):
+        return {"codice": cod, "settore": res, "conf": "alta", "metodo": "esatto_2022", "nota": ""}
+
+    # Gestione oggetto _Match restituito da MapperAdapter.lookup(code)
+    sett = getattr(res, "settore", None) or getattr(res, "sector", None)
+    conf = getattr(res, "conf", None) or getattr(res, "confidence", None) or "alta"
+    metodo = getattr(res, "metodo", None) or getattr(res, "method", None) or "esatto_2022"
+    nota = getattr(res, "nota", None) or getattr(res, "note", None) or ""
+    return {
+        "codice": cod,
+        "settore": sett,
+        "conf": conf,
+        "metodo": metodo,
+        "nota": nota,
+    }
+
+def _invoca_r0(r0_fn: Callable[..., Any] | None, record: dict, c: dict[str, str]) -> dict:
+    """Invoca r0_con_ipa (anche se avvolta in functools.partial) e normalizza il risultato in dict."""
+    if not r0_fn:
+        return {"stato": "escalation"}
+
+    sig = inspect.signature(r0_fn)
+    params = sig.parameters
+    if "campi" in params:
+        raw_r0 = r0_fn(record, campi=c)
+    elif "c" in params:
+        raw_r0 = r0_fn(record, c=c)
+    else:
+        raw_r0 = r0_fn(record)
+
+    if isinstance(raw_r0, tuple):
+        return raw_r0[0] if raw_r0 and isinstance(raw_r0[0], dict) else {"stato": "escalation"}
+    if isinstance(raw_r0, dict):
+        return raw_r0
+    return {"stato": "escalation"}
 
 
-# ----------------------------------------------------------------------------- qualità web
-def valuta_qualita(ident: dict, riass: dict | None, rag: dict | None, ctx: Contesto) -> tuple[str, list[str]]:
-    if not riass or not rag or not rag.get("top"):
-        return "assente", ["web_senza_esito"]
-    if not riass.get("evidenza_sufficiente", True):
-        return "assente", ["evidenza_insufficiente"]
-    flags = []
-    if RANK_IDENT.get(ident["livello"] or "nessuna", 0) < RANK_IDENT[ctx.identita_minima]:
-        flags.append("identita_non_verificata")
-    if riass.get("possibile_omonimia"):
-        flags.append("possibile_omonimia")
-    if rag["margin"] < ctx.min_margin:
-        flags.append("margine_rag_basso")
-    if rag["top"] in ctx.catch_all:
-        flags.append("settore_web_generico")
-    return ("debole" if flags else "forte"), flags
+def _scegli_codice_principale_db(
+    codici_db: list[str],
+    mappa_risultati: dict[str, dict],
+    codice_suggerito_researcher: str | None = None,
+    settore_web: str | None = None,
+    nis_comp: set[str] | None = None,
+) -> tuple[str | None, list[str]]:
+    """
+    Elegge il codice ATECO principale tra quelli censiti a DB (non ordinati per rilevanza)
+    e restituisce (codice_primario, codici_secondari).
+    """
+    if not codici_db:
+        return None, []
+
+    nis = nis_comp or set()
+    suggerito = _pulisci_codice_ateco(codice_suggerito_researcher or "")
+
+    def _score(cod: str) -> tuple:
+        info = mappa_risultati.get(cod) or {}
+        sett = info.get("settore")
+        specificita = len(re.sub(r"\D", "", cod))
+        return (
+            1 if suggerito and cod == suggerito else 0,          # 1. Scelto dal Researcher tra i codici DB
+            1 if settore_web and sett == settore_web else 0,     # 2. Allineato al settore web/RAG
+            1 if nis and sett in nis else 0,                     # 3. Coerente con NIS2
+            specificita,                                         # 4. Maggiore dettaglio (6 cifre > 4 > 2)
+        )
+
+    ordinati = sorted(codici_db, key=_score, reverse=True)
+    return ordinati[0], ordinati[1:]
 
 
-# ----------------------------------------------------------------------------- funzione principale
-def _web(ctx: Contesto, nome, comune, website) -> dict:
-    if ctx.web_fn:
-        return ctx.web_fn(nome, comune, website)
-    from web_evidence import get_web_evidence
-    return get_web_evidence(nome, ctx.serper_key, comune, website, read_website=ctx.leggi_sito, cache_dir=ctx.cache_dir)
-
-
-def _riassumi(ctx: Contesto, nome, evidenza) -> dict:
-    if ctx.riassumi_fn:
-        return ctx.riassumi_fn(nome, evidenza)
-    from real_activity import summarize_activity
-    return summarize_activity(nome, evidenza, ctx.model)
-
-
-def costruisci_segnali(record: Mapping[str, Any], ctx: Contesto) -> tuple[Segnali, dict]:
-    from rag_evidence import rag_evidence
-    c = ctx.campi
-    nome = _txt(record.get(c["denominazione"])) or ""
-    traccia: dict = {"id": record.get("guid") or record.get("id"), "denominazione": nome}
+def parse_nis(val: Any, nis_map: dict[str, set[str]] | None = None) -> tuple[list[str], set[str], list[str]]:
+    """
+    Estrae le etichette NIS2 dichiarate, le mappa ai settori compatibili tramite nis_map
+    e restituisce (etichette_dichiarate, settori_compatibili, flags).
+    """
+    nis_lab = _split_multi(val)
+    nis_comp: set[str] = set()
     flags: list[str] = []
 
-    storico = _txt(record.get(c["storico"]))
-    nis_lab = parse_nis(record.get(c["nis"]))
-    nis_comp = None
-    if ctx.nis_map and nis_lab:
-        mappa = {norm(k): set(v) for k, v in ctx.nis_map.items()}
-        nis_comp = set()
-        for lab in nis_lab:
-            if norm(lab) in mappa:
-                nis_comp |= mappa[norm(lab)]
+    if nis_lab and nis_map:
+        mappa_nis = {norm(k): set(v) for k, v in nis_map.items()}
+        for et in nis_lab:
+            et_norm = norm(et)
+            et_base = re.sub(r"\s*\(allegato\s+[ivx]+\)\s*$", "", et_norm).strip()
+            if et_norm in mappa_nis:
+                nis_comp |= mappa_nis[et_norm]
+            elif et_base in mappa_nis:
+                nis_comp |= mappa_nis[et_base]
             else:
-                flags.append(f"nis_etichetta_sconosciuta:{lab}")
-        nis_comp = nis_comp or None
-    traccia["nis"] = {"dichiarati": nis_lab, "compatibili": sorted(nis_comp or [])}
+                flags.append(f"nis_etichetta_sconosciuta:{et}")
 
-    # 1. R0
-    #r0 = r0_classifica({**record, "denominazione": nome})
-    rec_r0 = {**record, "denominazione": nome}
-    r0 = ctx.r0_fn(rec_r0) if ctx.r0_fn else r0_classifica(rec_r0)
-    traccia["r0"] = r0
-    base = dict(r0=r0, storico=storico, storico_indipendente=ctx.storico_indipendente, nis_compatibili=nis_comp)
-    if r0["stato"] == "risolto" and ctx.short_circuit_r0:
-        return Segnali(**base, flags=flags + ["web_saltato_r0"]), traccia
+    return nis_lab, nis_comp, flags
 
-    # 2. codici
-    c_in = _codice_valido(record.get(c["ateco_input"]))
-    if not _vuoto(record.get(c["ateco_input"])) and not c_in:
+
+# ==============================================================================
+# 3. INTERROGAZIONE RAG E VALUTAZIONE QUALITÀ EVIDENZA WEB
+# ==============================================================================
+
+def rag_evidence(
+    collection: Any,
+    queries: list[str],
+    top_k: int = 5,
+    min_sim: float = 0.45,
+    mapper: Any = None,
+) -> dict:
+    """
+    Interroga ChromaAdapter (con embedding e5 + prefisso 'query: ') o la collection ChromaDB
+    e aggrega i punteggi normalizzati per settore.
+    """
+    if collection is None or not queries:
+        return {"top": None, "margin": 0.0, "scores": {}, "codes": []}
+
+    queries_pulite = [_txt(q) for q in queries if _txt(q)]
+    if not queries_pulite:
+        return {"top": None, "margin": 0.0, "scores": {}, "codes": []}
+
+    hits_totali: list[dict] = []
+
+    if hasattr(collection, "search") and callable(collection.search):
+        for q_clean in queries_pulite:
+            hits_totali.extend(collection.search(q_clean, top_k=top_k) or [])
+    elif hasattr(collection, "query") and callable(collection.query):
+        # ChromaAdapter.query accetta query_texts: list[str], n_results: int, include: list[str]
+        raw = collection.query(
+            query_texts=queries_pulite,
+            n_results=top_k,
+            include=["metadatas", "distances"],
+        )
+        all_metas = raw.get("metadatas") or []
+        all_dists = raw.get("distances") or []
+        for metas, dists in zip(all_metas, all_dists):
+            for meta, dist in zip(metas or [], dists or []):
+                if isinstance(meta, dict):
+                    hits_totali.append({
+                        "codice_ateco": meta.get("codice_ateco") or meta.get("codice"),
+                        "settore": meta.get("settore"),
+                        "descrizione": meta.get("descrizione", ""),
+                        "similarita": round(1.0 - float(dist), 4),
+                    })
+
+    best_by_code: dict[str, dict] = {}
+    for h in hits_totali:
+        cod = _pulisci_codice_ateco(str(h.get("codice_ateco") or h.get("codice") or ""))
+        sett = _txt(h.get("settore")) or None
+        desc = _txt(h.get("descrizione"))
+        sim = float(h.get("similarita") or h.get("score") or 0.0)
+
+        if not cod:
+            continue
+
+        if not sett and mapper is not None:
+            m_info = _invoca_mapper(mapper, cod)
+            if m_info:
+                sett = m_info.get("settore")
+
+        if cod not in best_by_code or sim > best_by_code[cod]["similarita"]:
+            best_by_code[cod] = {
+                "codice_ateco": cod,
+                "settore": sett,
+                "descrizione": desc,
+                "similarita": round(sim, 4),
+            }
+
+    codes_sorted = sorted(best_by_code.values(), key=lambda x: x["similarita"], reverse=True)[:top_k]
+
+    pesi: dict[str, float] = defaultdict(float)
+    for item in codes_sorted:
+        if item["settore"] and item["similarita"] >= min_sim:
+            pesi[item["settore"]] += item["similarita"]
+
+    tot = sum(pesi.values())
+    scores = {
+        k: round(v / tot, 4)
+        for k, v in sorted(pesi.items(), key=lambda x: x[1], reverse=True)
+    } if tot > 0 else {}
+
+    ordinati = list(scores.items())
+    top_sett = ordinati[0][0] if ordinati else None
+    margine = round(ordinati[0][1] - (ordinati[1][1] if len(ordinati) > 1 else 0.0), 4) if ordinati else 0.0
+
+    return {
+        "top": top_sett,
+        "margin": margine,
+        "scores": scores,
+        "codes": codes_sorted,
+    }
+
+def valuta_qualita(ident: dict | None, riass: dict | None, rag: dict | None, ctx: Contesto) -> tuple[str, list[str]]:
+    """Classifica la qualità dell'evidenza web/RAG in 'forte', 'debole' o 'assente'."""
+    qflags: list[str] = []
+    if not riass or not riass.get("evidenza_sufficiente") or not rag or not rag.get("top"):
+        return "assente", qflags
+
+    if riass.get("possibile_omonimia"):
+        qflags.append("possibile_omonimia")
+        return "debole", qflags
+
+    top_sett = rag["top"]
+    margine = float(rag.get("margin") or 0.0)
+    top_sim = float(rag["codes"][0]["similarita"]) if rag.get("codes") else 0.0
+    liv_id = (ident or {}).get("livello")
+
+    if top_sett in ("Altre società private", "Altre società pubbliche"):
+        qflags.append("settore_web_generico")
+
+    if not liv_id:
+        qflags.append("identita_non_verificata")
+
+    if margine < ctx.soglia_margine_rag:
+        qflags.append("margine_rag_basso")
+
+    if (
+        liv_id in ("piva", "nome")
+        and top_sett not in ("Altre società private", "Altre società pubbliche")
+        and margine >= ctx.soglia_margine_rag
+        and top_sim >= ctx.min_sim
+    ):
+        return "forte", qflags
+
+    return "debole", qflags
+
+
+# ==============================================================================
+# 4. COSTRUZIONE SEGNALI ED ENTRYPOINT DI CLASSIFICAZIONE
+# ==============================================================================
+
+def costruisci_segnali(record: dict, ctx: Contesto) -> tuple[Any, dict]:
+    """
+    Costruisce l'oggetto Segnali e la traccia diagnostica per un record aziendale,
+    eleggendo dinamicamente il codice ATECO principale tra quelli non ordinati del DB.
+    """
+    from decisione_settore import Segnali
+
+    c = ctx.campi
+    flags: list[str] = []
+
+    rec_id = _txt(record.get(c["id"]))
+    nome = _txt(record.get(c["denominazione"]))
+    storico = _txt(record.get(c["storico"])) or None
+    piva_val = _norm_id_11(record.get(c["partita_iva"])) or _norm_id_11(record.get(c["codice_fiscale"]))
+
+    # 1. Estrazione e mappatura di tutti i settori NIS2 dichiarati
+    nis_lab, nis_comp, nis_flags = parse_nis(record.get(c["nis"]), ctx.nis_map)
+    flags.extend(nis_flags)
+
+    # 2. Regole deterministiche su denominazione e IPA (R0)
+    r0_res = _invoca_r0(ctx.r0_fn, record, c)
+
+    # 3. Estrazione di TUTTI i codici ATECO + descrizioni dal DB (colonna 'atecos')
+  
+    coppie_ateco_db = _estrai_coppie_ateco(record, c)
+    codici_db = [cod for cod, _ in coppie_ateco_db]
+    desc_ateco_map = {cod: desc for cod, desc in coppie_ateco_db}
+    desc_ateco_list = [desc for _, desc in coppie_ateco_db if desc]
+
+    if not codici_db and not _vuoto(record.get(c["ateco"])):
         flags.append("codice_input_non_valido")
-    prim_web, sec_web = None, []
-    if ctx.ateco_web_fn:
-        try:
-            prim_web, sec_web = _codici_web(ctx.ateco_web_fn(record))
-        except Exception as e:
-            flags.append(f"ateco_web_errore:{type(e).__name__}")
-    m_in = _match(ctx.mapper, c_in, True) if c_in else None
-    m_web = _match(ctx.mapper, prim_web, False) if prim_web else None
-    m_sec = [_match(ctx.mapper, x, False) for x in sec_web]
 
-    # 3-4. web, RAG, qualità
+    mappa_risultati: dict[str, dict] = {}
+    for cod, desc in coppie_ateco_db:
+        res_m = _risolvi_ateco_da_descrizione(
+            cod=cod,
+            desc=desc,
+            collection=ctx.collection,
+            mapper=ctx.mapper,
+        )
+        if res_m and res_m.get("settore"):
+            mappa_risultati[cod] = res_m
+
+    # 4. Ricerca web + sintesi attività reale + RAG (saltata se R0 ha già risolto)
     web = riass = rag = ident = None
     qualita, sw = "assente", None
-    if ctx.usa_web and nome:
+    codice_suggerito_researcher: str | None = None
+    raccordo_ateco = ""
+
+    if r0_res.get("stato") == "risolto":
+        flags.append("web_saltato_r0")
+    elif ctx.usa_adk_researcher and nome:
         try:
-            web = _web(ctx, nome, _txt(record.get(c["comune"])), _txt(record.get(c["sito"])))
-        except Exception as e:
-            flags.append(f"web_errore:{type(e).__name__}")
-        if web and web.get("evidence_ok"):
-            try:
-                riass = _riassumi(ctx, nome, web["evidence_text"])
-                queries = list(riass.get("descrizioni_ateco") or []) + [riass.get("attivita_reale") or ""]
-                rag = rag_evidence(collection=ctx.collection, queries=queries, top_k=5, min_sim=ctx.min_sim)
-            except Exception as e:
-                flags.append(f"llm_rag_errore:{type(e).__name__}")
-            ids = {i for i in (digits(record.get(c["partita_iva"])), digits(record.get(c["codice_fiscale"]))) if len(i) == 11}
-            ident = verifica_identita(nome, ids, web, web.get("website"), ctx.leggi_sito)
+            from researcher_pipeline import ricerca_con_adk_researcher
+
+            riass = ricerca_con_adk_researcher(
+                denominazione=nome,
+                piva_o_cf=piva_val or None,
+                comune=_txt(record.get(c["comune"])) or None,
+                sito_noto=_txt(record.get(c["sito"])) or None,
+                codici_ateco_db=coppie_ateco_db,
+                nis_dichiarati=nis_lab,
+            )
+            codice_suggerito_researcher = riass.get("codice_ateco_prevalente_db")
+            raccordo_ateco = (riass.get("raccordo_ateco_storico") or "").upper()
+
+            web = {
+                "website": riass.get("sito_ufficiale"),
+                "evidence_ok": riass.get("evidenza_sufficiente"),
+                "evidence_text": (
+                    f"[ADK Researcher] {riass.get('attivita_reale')} | "
+                    f"ATECO DB scelto: {codice_suggerito_researcher or 'N/D'} ({raccordo_ateco or 'N/D'})"
+                ),
+            }
+            ident = {
+                "livello": "piva" if riass.get("piva_confermata") else ("nome" if riass.get("sito_ufficiale") else None),
+                "piva_sul_sito": bool(riass.get("piva_confermata")),
+            }
+
+            nis_prim = riass.get("settore_nis2_primario")
+            if nis_prim and len(nis_lab) > 1 and ctx.nis_map:
+                mappa_nis = {norm(k): set(v) for k, v in ctx.nis_map.items()}
+                if norm(nis_prim) in mappa_nis:
+                    nis_comp = mappa_nis[norm(nis_prim)]
+                    flags.append(f"nis_disambiguato:{nis_prim}")
+
+            if riass.get("evidenza_sufficiente") and ctx.collection is not None:
+                rag = rag_evidence(
+                    collection=ctx.collection,
+                    queries=riass["descrizioni_ateco"],
+                    top_k=5,
+                    min_sim=ctx.min_sim,
+                )
             qualita, qflags = valuta_qualita(ident, riass, rag, ctx)
             flags += qflags
             sw = rag["top"] if qualita != "assente" and rag else None
-        elif web is not None:
-            flags.append("evidenza_web_insufficiente")
-
-    # 5. codice di riferimento
-    scelto = _scegli_codice(m_in, m_web, sw, flags)
-    strum = False
-    if scelto:
-        from real_activity import _instrumental
-        strum = bool(_instrumental(scelto["codice"]))
-        if "ELIMINATO" in (scelto["nota"] or ""):
-            flags.append("codice_eliminato_2025")
-
-    traccia.update({
-        "codici": {"input": m_in, "web_primario": m_web, "web_secondari": m_sec, "scelto": scelto},
-        "web": None if not web else {"website": web.get("website"), "evidence_ok": web.get("evidence_ok"),
-                                      "evidence_text": web.get("evidence_text"), "identita": ident},
-        "riassunto": riass,
-        "rag": None if not rag else {"scores": rag["scores"], "margin": rag["margin"], "codes": rag["codes"][:5]},
-        "qualita_web": qualita,
-    })
-    seg = Segnali(
-        **base, settore_codice=scelto["settore"] if scelto else None, conf_codice=scelto["conf"] if scelto else None,
-        strumentale=strum, settori_secondari={m["settore"] for m in m_sec if m["settore"]},
-        settore_web=sw, qualita_web=qualita, candidati_rag=list(rag["scores"])[:3] if rag else [], flags=flags)
-    return seg, traccia
-
-
-def classifica_record(record: Mapping[str, Any], ctx: Contesto, policy: str = "entita") -> dict:
-    seg, tr = costruisci_segnali(record, ctx)
-    res = decidi_settore(seg, policy=policy)
-    return {**res, "id": tr["id"], "traccia": tr}
-
-
-def classifica_dataframe(df, ctx: Contesto, policy: str = "entita", salva_traccia: bool = False):
-    """Una riga per record. Un errore su un record produce stato 'errore' e il batch prosegue."""
-    import pandas as pd
-    righe = []
-    for _, row in df.iterrows():
-        try:
-            r = classifica_record(row.to_dict(), ctx, policy)
-            tr = r.pop("traccia")
-            r["flags"] = "; ".join(r["flags"])
-            r["candidati"] = "; ".join(r["candidati"])
-            if salva_traccia:
-                r["traccia_json"] = json.dumps(tr, ensure_ascii=False, default=str)
         except Exception as e:
-            r = {"stato": "errore", "motivo": f"{type(e).__name__}: {e}"}
-        righe.append(r)
-    return pd.concat([df.reset_index(drop=True), pd.DataFrame(righe).add_prefix("sett_")], axis=1)
+            flags.append(f"adk_researcher_errore:{type(e).__name__}:{e}")
+
+    # 5. Elezione dinamica del codice ATECO primario tra i codici non ordinati del DB
+    c_in, sec_in = _scegli_codice_principale_db(
+        codici_db=codici_db,
+        mappa_risultati=mappa_risultati,
+        codice_suggerito_researcher=codice_suggerito_researcher,
+        settore_web=sw,
+        nis_comp=nis_comp,
+    )
+
+    if c_in and codici_db and c_in != codici_db[0]:
+        flags.append(f"ateco_primario_rieletto:{codici_db[0]}->{c_in}")
+
+    m_in = mappa_risultati.get(c_in) if c_in else None
+    m_sec = [mappa_risultati[cod] for cod in sec_in if cod in mappa_risultati]
+
+    if m_in and raccordo_ateco in ("CONTENITORE_FORMALE", "OBSOLETO/SUPERATO"):
+        if not (sw and m_in.get("settore") == sw):
+            m_in["conf"] = "bassa"
+            flags.append(f"ateco_db_{raccordo_ateco.lower().replace('/', '_')}")
+
+    # 6. Assemblaggio oggetto Segnali e traccia di audit
+    settori_secondari = list(dict.fromkeys([m["settore"] for m in m_sec if m.get("settore")]))
+    candidati_rag = list((rag or {}).get("scores", {}).keys())
+    strumentale = bool(c_in and c_in.startswith("70.10"))
+
+    segnali = Segnali(
+        settore_codice=m_in["settore"] if m_in else None,
+        conf_codice=m_in["conf"] if m_in else None,
+        settori_secondari=settori_secondari,
+        strumentale=strumentale,
+        settore_web=sw,
+        qualita_web=qualita,
+        candidati_rag=candidati_rag,
+        nis_compatibili=nis_comp,
+        storico=storico,
+        storico_indipendente=ctx.storico_indipendente,
+        r0=r0_res,
+        flags=flags,
+    )
+
+    traccia = {
+        "id": rec_id,
+        "denominazione": nome,
+        "settore_originale":storico,
+        "nis": {
+            "dichiarati": nis_lab,
+            "compatibili": sorted(nis_comp),
+        },
+        "r0": r0_res,
+        "coppie_ateco_db": [{"codice": cod, "descrizione": desc_ateco_map.get(cod, "")} for cod in codici_db],
+        "descrizioni_ateco_db": desc_ateco_list,
+        "codici": {
+            "input": m_in,
+            "web_primario": None,
+            "web_secondari": m_sec,
+            "scelto": m_in,
+        },
+        "web": {
+            **(web or {}),
+            "identita": ident or {"livello": None, "piva_sul_sito": False},
+        } if web else None,
+        "riassunto": riass,
+        "rag": rag,
+        "qualita_web": qualita,
+    }
+
+    return segnali, traccia
 
 
-# ----------------------------------------------------------------------------- auto-test (rete simulata)
-def _selftest() -> int:
-    global sito_cita_identificativi
-    C, T, W, M = "Commercio all'ingrosso e al dettaglio", "Tecnologico", "Altre società private", "Manifatturiero"
+def _parse_nis_dettagliato(val: Any, nis_map: dict[str, set[str]] | None = None) -> tuple[list[str], set[str], list[str]]:
+    """Estrae etichette NIS2 dichiarate, settori compatibili e flags."""
+    nis_lab = _split_multi(val)
+    nis_comp: set[str] = set()
+    flags: list[str] = []
 
-    class Mp:  # mapper finto: 2022 nativo + lookup 2025
-        sector_of = {"620100": T, "821909": W, "292309": M, "471120": C}
-        def lookup(self, code):
-            k = digits(code)
-            sec = {"62": T, "82": W, "29": M, "47": C, "46": C}.get(k[:2])
-            class R: pass
-            r = R(); r.sector, r.confidence, r.method, r.note = sec, "media" if sec else "nessuna", "antenato_uniforme", ""
-            return r
+    if nis_lab and nis_map:
+        mappa_nis = {norm(k): set(v) for k, v in nis_map.items()}
+        for et in nis_lab:
+            et_norm = norm(et)
+            et_base = re.sub(r"\s*\(allegato\s+[ivx]+\)\s*$", "", et_norm).strip()
+            if et_norm in mappa_nis:
+                nis_comp |= mappa_nis[et_norm]
+            elif et_base in mappa_nis:
+                nis_comp |= mappa_nis[et_base]
+            else:
+                flags.append(f"nis_etichetta_sconosciuta:{et}")
 
-    class Col:  # RAG finto
-        def query(self, query_texts, n_results, where, include):
-            M_, D_ = [], []
-            for q in query_texts:
-                sec = T if "software" in q.lower() else C if re.search(r"supermerc|commercio|discount", q.lower()) else None
-                M_.append([{"codice_ateco": "x", "settore": sec, "livello": "Classe", "descrizione": q}] if sec else [])
-                D_.append([0.2] if sec else [])
-            return {"metadatas": M_, "distances": D_}
-
-    n = {"web": 0}
-    def web_fn(nome, comune, website):
-        n["web"] += 1
-        if "VUOTA" in nome:
-            return {"website": None, "kg": {}, "site_text": "", "evidence_text": "", "evidence_ok": False}
-        if "ERRORE" in nome:
-            raise TimeoutError()
-        txt = "sviluppo software gestionale" if "SOFT" in nome else "catena di supermercati discount"
-        return {"website": "https://x.it", "kg": {"title": nome}, "site_text": f"{nome} {txt}",
-                "evidence_text": f"{nome}: {txt}. " * 8, "evidence_ok": True}
-    riass = lambda nome, ev: {"attivita_reale": ev[:60], "descrizioni_ateco": [ev[:60]],
-                              "evidenza_sufficiente": True, "possibile_omonimia": "OMONIMA" in nome}
-    ctx = Contesto(mapper=Mp(), collection=Col(), web_fn=web_fn, riassumi_fn=riass,
-                   ateco_web_fn=lambda rec: rec.get("_web_codes"),
-                   nis_map={"Settore ICT": {T}, "Energia": {"Energia"}})
-
-    trovata = {"v": True}
-    sito_cita_identificativi = lambda url, ids, **k: trovata["v"]
-
-    def run(rec, **kw):
-        return classifica_record(rec, ctx, **kw)
-
-    casi = []
-    # 1 R0 risolto: nessuna chiamata web
-    n["web"] = 0
-    r = run({"denominazione": "COMUNE DI VERONA", "codice_ateco": "84.11.10"})
-    casi.append(("R0 senza web", (r["regola"], n["web"]), ("R0", 0)))
-    # 2 R2: codice 2022 + web concordi, P.IVA sul sito
-    r = run({"denominazione": "ACME SOFT SRL", "partita_iva": "01234567890", "codice_ateco": "62.01.00"})
-    casi.append(("R2 concordi", (r["regola"], r["stato"], r["confidenza"]), ("R2", "automatico", "alta")))
-    # 3 R9: codice strumentale (82.1) contro web forte
-    r = run({"denominazione": "EUROSPIN ITALIA SPA", "partita_iva": "01234567890", "codice_ateco": "82.19.09"})
-    casi.append(("R9 strumentale", (r["regola"], r["stato"], r["settore"]), ("R9", "revisione", W)))
-    # 4 web vuoto: solo codice
-    r = run({"denominazione": "VUOTA SRL", "codice_ateco": "62.01.00"})
-    casi.append(("solo codice -> R4", (r["regola"], r["stato"]), ("R4", "provvisorio")))
-    # 5 web in errore: il record non si ferma
-    r = run({"denominazione": "ERRORE SRL", "codice_ateco": "62.01.00"})
-    casi.append(("web in errore", (r["regola"], any(f.startswith("web_errore") for f in r["flags"])), ("R4", True)))
-    # 6 identità non verificata e nome assente dalla scheda -> web debole -> R10
-    trovata["v"] = False
-    r = run({"denominazione": "ALFA", "partita_iva": "01234567890", "codice_ateco": "29.23.09",
-             "_web_codes": None})
-    ctx.identita_minima = "piva"
-    r = run({"denominazione": "BETA SOFT SRL", "partita_iva": "01234567890", "codice_ateco": "29.23.09"})
-    casi.append(("web debole -> R10", (r["regola"], "identita_non_verificata" in r["flags"]), ("R10", True)))
-    ctx.identita_minima = "nome"
-    trovata["v"] = True
-    # 7 codici discordanti: il web arbitra
-    r = run({"denominazione": "GAMMA SOFT SRL", "partita_iva": "01234567890", "codice_ateco": "29.23.09",
-             "_web_codes": ["62.10.00"]})
-    casi.append(("codici discordanti", (r["regola"], "codici_discordanti_web_arbitra" in r["flags"]), ("R2", True)))
-    # 8 NIS sul web: R8 con confidenza alta
-    r = run({"denominazione": "DELTA SOFT SRL", "partita_iva": "01234567890", "codice_ateco": "47.11.20",
-             "settori_nis_autodichiarati": "['Settore ICT']"})
-    casi.append(("R8 + NIS", (r["regola"], r["confidenza"], r["coerenza_nis"]), ("R8", "alta", "coerente")))
-    # 9 etichetta NIS sconosciuta: segnalata e ignorata
-    r = run({"denominazione": "DELTA SOFT SRL", "partita_iva": "01234567890", "codice_ateco": "62.01.00",
-             "settori_nis_autodichiarati": ["Boh"]})
-    casi.append(("NIS sconosciuta", (any(f.startswith("nis_etichetta_sconosciuta") for f in r["flags"]), r["coerenza_nis"]), (True, "assente")))
-    # 10 storico
-    r = run({"denominazione": "ACME SOFT SRL", "partita_iva": "01234567890", "codice_ateco": "62.01.00", "settore_originario": M})
-    casi.append(("esito vs storico", r["esito_vs_storico"], "corretto"))
-    # 11 batch con un record rotto
-    import pandas as pd
-    df = classifica_dataframe(pd.DataFrame([{"denominazione": "ACME SOFT SRL", "codice_ateco": "62.01.00"},
-                                            {"denominazione": None, "codice_ateco": None}]), ctx)
-    casi.append(("batch", list(df["sett_stato"]), ["automatico", "revisione"]))
-
-    ko = 0
-    for nome, got, att in casi:
-        ok = got == att
-        ko += not ok
-        print(f"{'OK ' if ok else 'KO '} {nome:22s} {got}" + ("" if ok else f"   atteso {att}"))
-    print(f"\n{len(casi) - ko}/{len(casi)} ok")
-    return ko
+    return nis_lab, nis_comp, flags
 
 
-if __name__ == "__main__":
-    raise SystemExit(_selftest())
+def parse_nis(
+    val: Any,
+    nis_map: dict[str, set[str]] | None = None,
+) -> list[str] | tuple[list[str], set[str], list[str]]:
+    """
+    - Con 1 argomento (chiamata da pipeline_finale.py -> elenca_nis): restituisce la lista delle etichette NIS2.
+    - Con 2 argomenti (chiamata da costruisci_segnali): restituisce (etichette_dichiarate, settori_compatibili, flags).
+    """
+    nis_lab = _split_multi(val)
+    if nis_map is None:
+        return nis_lab
+
+    nis_comp: set[str] = set()
+    flags: list[str] = []
+
+    if nis_lab and nis_map:
+        mappa_nis = {norm(k): set(v) for k, v in nis_map.items()}
+        for et in nis_lab:
+            et_norm = norm(et)
+            et_base = re.sub(r"\s*\(allegato\s+[ivx]+\)\s*$", "", et_norm).strip()
+            if et_norm in mappa_nis:
+                nis_comp |= mappa_nis[et_norm]
+            elif et_base in mappa_nis:
+                nis_comp |= mappa_nis[et_base]
+            else:
+                flags.append(f"nis_etichetta_sconosciuta:{et}")
+
+    return nis_lab, nis_comp, flags
+
+
+def classifica_record(record: dict, ctx: Contesto, policy: str = "entita") -> dict:
+    """
+    Compatibile con pipeline_finale.py: esegue costruisci_segnali -> decidi_settore
+    e restituisce il dizionario decisionale arricchito con la chiave 'traccia'.
+    """
+    from decisione_settore import decidi_settore
+
+    segnali, traccia = costruisci_segnali(record, ctx)
+    dec = decidi_settore(segnali, policy=policy)
+    return {**dec, "traccia": traccia}

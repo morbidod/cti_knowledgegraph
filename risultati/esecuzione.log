@@ -1,0 +1,55 @@
+15:58:17 | INFO  | Batch: 49 totali | 0 già completati | 49 da elaborare
+15:58:59 | INFO  | [1/49] (42.0s) riga_0 | O.T.I. S.R.L. OFFICINE TERAPIE INNOVAT | Orig:Sanitario                => R2 [automatico] -> Farmaceutico
+15:59:04 | INFO  | [2/49] (5.1s) riga_1 | IRCCS Lazzaro Spallanzani              | Orig:Sanitario                => R6 [provvisorio] -> Sanitario
+15:59:04 | INFO  | [3/49] (0.0s) riga_2 | Azienda Socio Sanitaria Territoriale d | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:04 | INFO  | [4/49] (0.0s) riga_3 | Asst Centro Specialistico Ortopedico T | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:08 | INFO  | [5/49] (4.1s) riga_4 | Fond.IRCCSIst.Naz.Tumori-MI            | Orig:Sanitario                => R6 [provvisorio] -> Sanitario
+15:59:12 | INFO  | [6/49] (4.0s) riga_5 | IST.G.Gaslini                          | Orig:Sanitario                => R6 [provvisorio] -> Sanitario
+15:59:12 | INFO  | [7/49] (0.0s) riga_6 | Azienda Sanitaria Locale Vercelli      | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:12 | INFO  | [8/49] (0.0s) riga_7 | Azienda Socio Sanitaria Territoriale d | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:12 | INFO  | [9/49] (0.0s) riga_8 | Azienda Sanitaria Locale NO            | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:12 | INFO  | [10/49] (0.0s) riga_9 | Azienda Sanitaria Provinciale di Trapa | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:12 | INFO  | --- Avanzamento: 10/49 | media 5.5s/rec ---
+15:59:17 | INFO  | [11/49] (4.3s) riga_10 | Agenzia di Tutela della Salute della V | Orig:Sanitario                => R6 [provvisorio] -> Pubblica amministrazione centrale
+15:59:17 | INFO  | [12/49] (0.0s) riga_11 | ASST DI MONZA                          | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:17 | INFO  | [13/49] (0.0s) riga_12 | ASST OVEST MILANESE                    | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:17 | INFO  | [14/49] (0.0s) riga_13 | Azienda Socio Sanitaria Territoriale d | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:21 | INFO  | [15/49] (4.9s) riga_14 | Fondazione Istituto Neurologico C. Bes | Orig:Sanitario                => R6 [provvisorio] -> Sanitario
+15:59:22 | INFO  | [16/49] (0.0s) riga_15 | Azienda Socio Sanitaria Territoriale G | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:26 | INFO  | [17/49] (4.3s) riga_16 | AZIENDA SPECIALE COMUNALE "CREMONA SOL | Orig:Sanitario                => R2 [automatico] -> Sanitario
+15:59:26 | INFO  | [18/49] (0.0s) riga_17 | ASST DI MANTOVA                        | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:30 | INFO  | [19/49] (4.1s) riga_18 | Agenzia di Tutela della Salute dell'In | Orig:Sanitario                => R6 [provvisorio] -> Pubblica amministrazione centrale
+15:59:35 | INFO  | [20/49] (5.1s) riga_19 | FONDAZ.IRCCS CA' GRANDA - OSPEDALE MAG | Orig:Sanitario                => R6 [provvisorio] -> Sanitario
+15:59:35 | INFO  | --- Avanzamento: 20/49 | media 3.9s/rec ---
+15:59:40 | INFO  | [21/49] (4.5s) riga_20 | Agenzia di Tutela della Salute della B | Orig:Sanitario                => R6 [provvisorio] -> Pubblica amministrazione centrale
+15:59:44 | INFO  | [22/49] (4.3s) riga_21 | ZAMBON S.P.A.                          | Orig:Sanitario                => R2 [automatico] -> Farmaceutico
+15:59:51 | INFO  | [23/49] (7.4s) riga_22 | PROVINCIA RELIGIOSA SAN MARZIANO DI DO | Orig:Sanitario                => R2 [automatico] -> Sanitario
+15:59:51 | INFO  | [24/49] (0.0s) riga_23 | Azienda Zero                           | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:51 | INFO  | [25/49] (0.0s) riga_24 | Azienda Socio Sanitaria Territoriale M | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:51 | INFO  | [26/49] (0.0s) riga_25 | Azienda Ospedaliero-universitaria Magg | Orig:Sanitario                => R0 [automatico] -> Sanitario
+15:59:56 | INFO  | [27/49] (4.5s) riga_26 | INCYTE BIOSCIENCES ITALY S.R.L.        | Orig:Sanitario                => R2 [automatico] -> Farmaceutico
+16:00:00 | INFO  | [28/49] (4.3s) riga_27 | TERESA CAMPLANI                        | Orig:Sanitario                => R2 [automatico] -> Sanitario
+16:00:00 | INFO  | [29/49] (0.0s) riga_28 | Azienda Sanitaria Locale di Pescara    | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:00 | INFO  | [30/49] (0.0s) riga_29 | Azienda Sanitaria Locale Roma 3        | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:00 | INFO  | --- Avanzamento: 30/49 | media 3.4s/rec ---
+16:00:00 | INFO  | [31/49] (0.0s) riga_30 | Azienda Sanitaria Locale VCO           | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:04 | INFO  | [32/49] (4.4s) riga_31 | REMBRANDT COOPERATIVA SOCIALE          | Orig:Sanitario                => R2 [automatico] -> Sanitario
+16:00:10 | INFO  | [33/49] (6.1s) riga_32 | DOMUS PATRIZIA  - S.R.L.               | Orig:Sanitario                => R2 [automatico] -> Sanitario
+16:00:15 | INFO  | [34/49] (4.1s) riga_33 | PUNTO SERVICE - COOPERATIVA SOCIALE A  | Orig:Sanitario                => R2 [automatico] -> Sanitario
+16:00:15 | INFO  | [35/49] (0.0s) riga_34 | Azienda Socio Sanitaria Territoriale d | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:15 | INFO  | [36/49] (0.0s) riga_35 | Azienda Unita' Sanitaria Locale di Fro | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:15 | INFO  | [37/49] (0.0s) riga_36 | Azienda Socio Sanitaria Territoriale d | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:15 | INFO  | [38/49] (0.0s) riga_37 | AZIENDA SOCIO SANITARIA TERRITORIALE d | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:15 | INFO  | [39/49] (0.0s) riga_38 | Azienda Sanitaria Provinciale di Agrig | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:15 | INFO  | [40/49] (0.0s) riga_39 | Azienda sanitaria Locale - ASL - Asti  | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:15 | INFO  | --- Avanzamento: 40/49 | media 2.9s/rec ---
+16:00:19 | INFO  | [41/49] (4.6s) riga_40 | Azienda U.S.L. Toscana Nord - Ovest    | Orig:Sanitario                => R6 [revisione] -> Sanitario
+16:00:23 | INFO  | [42/49] (4.0s) riga_41 | Fondazione Opera San Francesco per i p | Orig:Sanitario                => R6 [provvisorio] -> Sanitario
+16:00:27 | INFO  | [43/49] (4.1s) riga_42 | Agenzia di Tutela della Salute della M | Orig:Sanitario                => R6 [provvisorio] -> Pubblica amministrazione centrale
+16:00:32 | INFO  | [44/49] (4.6s) riga_43 | ATS Bergamo                            | Orig:Sanitario                => R6 [provvisorio] -> Pubblica amministrazione centrale
+16:00:37 | INFO  | [45/49] (4.7s) riga_44 | Agenzia di Tutela della Salute di Bres | Orig:Sanitario                => R6 [provvisorio] -> Pubblica amministrazione centrale
+16:00:37 | INFO  | [46/49] (0.0s) riga_45 | Azienda Socio Sanitaria Territoriale d | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:41 | INFO  | [47/49] (4.4s) riga_46 | Istituto Zooprofilattico Sperimentale  | Orig:Sanitario                => R6 [revisione] -> Agricoltura
+16:00:46 | INFO  | [48/49] (4.6s) riga_47 | Agenzia di Tutela della Salute della C | Orig:Sanitario                => R6 [provvisorio] -> Sanitario
+16:00:46 | INFO  | [49/49] (0.0s) riga_48 | Azienda Sanitaria Locale CN2 Alba-Bra  | Orig:Sanitario                => R0 [automatico] -> Sanitario
+16:00:46 | INFO  | --- Avanzamento: 49/49 | media 3.0s/rec ---

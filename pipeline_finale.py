@@ -158,10 +158,11 @@ def _carica_checkpoint(path: str) -> dict[str, dict]:
     return done
 
 
-def esegui(df: pd.DataFrame, ctx: Contesto, out_dir: str, policy: str = "entita", id_col: str | None = None,
+def esegui_pipeline(df: pd.DataFrame, ctx: Contesto, out_dir: str, policy: str = "entita", id_col: str | None = None,
            arbitro_fn: Callable | None = None, limit: int | None = None, ricomincia: bool = False,
            gold: pd.DataFrame | None = None, ogni: int = 10) -> dict:
     os.makedirs(out_dir, exist_ok=True)
+    print("debug campi:",ctx.campi)
     ck_path = os.path.join(out_dir, "checkpoint.jsonl")
     if ricomincia and os.path.exists(ck_path):
         os.remove(ck_path)
@@ -177,10 +178,13 @@ def esegui(df: pd.DataFrame, ctx: Contesto, out_dir: str, policy: str = "entita"
 
     log = _setup_logger(out_dir)
     log.info(f"Avvio batch: {len(df)} totali | {len(done)} già completati | {len(todo)} da elaborare")
+    print("ctx campi:",ctx.campi)
+
 
     t0 = time.time()
     with open(ck_path, "a", encoding="utf-8") as ck:
         for n, (i, rec) in enumerate(todo, 1):
+
             rid = rec["_id"]
             nome = str(rec.get(ctx.campi["denominazione"]) or "")[:38]
             t_rec = time.time()
