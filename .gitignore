@@ -2,9 +2,15 @@
 .env
 .venv-ind
 config.ini
-temp
-data
+temp/
+data/
+doc/
+risultati/
+sector_lite/
+lib/
 Configuration
+*.cache
+*_pycache*
 
 *.csv
 *.xlsx
